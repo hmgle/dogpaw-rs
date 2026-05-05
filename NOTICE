@@ -1,0 +1,20 @@
+dogpaw-rs
+=========
+
+dogpaw-rs is distributed under the GNU General Public License version 3
+or later. See LICENSE.
+
+This project can use the Fairy-Stockfish Xiangqi NNUE network:
+
+  xiangqi-c07e94a5c7cb.nnue
+  https://github.com/fairy-stockfish/Fairy-Stockfish-NNUE
+
+The network file is not committed to this repository. Build and test scripts
+download it on demand from the Fairy-Stockfish NNUE repository and verify this
+SHA-256 checksum:
+
+  c07e94a5c7cbeae443ed79a8fa412875d833a7f8e04333815e39729c59d52e11
+
+Fairy-Stockfish and its NNUE networks are GPL-3.0 licensed. Keeping this
+repository GPL-3.0-or-later avoids mixing incompatible distribution terms when
+the engine is built, tested, or deployed with that network.

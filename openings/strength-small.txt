@@ -1,0 +1,25 @@
+# Small strength smoke suite
+#
+# This file is intentionally short enough for repeated A/B runs while still
+# covering the known fixed-depth mismatches and repetition/chase regressions.
+
+# Baseline and common early structures
+startpos
+startpos moves h2e2 h7e7
+startpos moves b2e2 b7e7
+startpos moves h2e2 b9c7 b0c2 h7e7
+startpos moves b2e2 h9g7 h0g2 b7e7
+startpos moves c3c4 h7e7 c0e2 c6c5
+
+# Current search-suite positions
+fen 2bakab2/4n4/3c1r3/p1p1p1p1p/2n6/3R5/P1P1P1P1P/2N1C4/4A4/2BAK4 w - - 0 1
+fen 4k4/3R5/9/4P4/9/9/9/5K3/9/9 w - - 0 1
+
+# Repetition and chase regressions
+fen 4k4/9/b2a4c/3N1n2p/9/2P6/P4C2P/4C4/4A4/2BA1K3 w - - 5 2
+fen 3a1kb2/3Ra4/4b4/p5r1p/9/4P1C2/P7P/8B/4c4/2BK5 w - - 0 2
+fen 3a1k3/4a4/4b3b/2n6/8P/P1B1N2C1/5p1c1/3K1A3/9/5A3 w - - 16 1
+
+# Imbalanced middlegames for breadth
+fen C2k1ab2/6n2/b2ac4/3N4p/9/2P6/P7P/3C5/4A4/2BA1K3 w - - 3 2
+fen 3a1k3/4a4/4b3b/2n6/8P/P1B1N2C1/5p1c1/3K1A3/9/5A3 b - - 16 1

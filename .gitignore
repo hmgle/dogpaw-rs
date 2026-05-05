@@ -1,0 +1,13 @@
+/target
+/local/
+/web/*.wasm
+/web/*.js
+/web/dist/
+.gstack/
+AGENTS.md
+.claude/
+.codex/
+.cache/
+.uv-cache/
+assets/*.nnue
+assets/*.nnue.gz

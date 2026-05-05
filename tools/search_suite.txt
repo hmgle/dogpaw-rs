@@ -1,0 +1,7 @@
+# name|depth|fen
+startpos|5|rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1
+midgame|5|2bakab2/4n4/3c1r3/p1p1p1p1p/2n6/3R5/P1P1P1P1P/2N1C4/4A4/2BAK4 w - - 0 1
+endgame|5|4k4/3R5/9/4P4/9/9/9/5K3/9/9 w - - 0 1
+loop_reported|1|4k4/9/b2a4c/3N1n2p/9/2P6/P4C2P/4C4/4A4/2BA1K3 w - - 5 2
+rook_chase|2|3a1kb2/3Ra4/4b4/p5r1p/9/4P1C2/P7P/8B/4c4/2BK5 w - - 0 2
+knight_loop|2|3a1k3/4a4/4b3b/2n6/8P/P1B1N2C1/5p1c1/3K1A3/9/5A3 w - - 16 1
