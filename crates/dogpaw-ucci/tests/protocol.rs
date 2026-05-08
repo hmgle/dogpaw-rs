@@ -43,7 +43,7 @@ fn perft_matches_startpos_baseline() {
 #[test]
 fn eval_reports_expected_startpos_score() {
     let output = run_protocol("position startpos\neval\nquit\n");
-    assert!(output.contains("info string eval score 162"));
+    assert!(output.contains("info string eval score 172"));
     assert!(output.contains("info string nnue bucket 7"));
     assert!(output.contains("raw 1700"));
 }

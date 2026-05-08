@@ -28,6 +28,7 @@ const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
+const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
 
@@ -2664,8 +2665,7 @@ fn adjusted_nnue_raw(position: &Position, trace: &NnueTrace) -> i32 {
     let delta = (non_pawn_material_for(position, Color::White)
         - non_pawn_material_for(position, Color::Black))
     .abs();
-    let entertainment = if delta <= piece_value(PieceKind::Bishop) - piece_value(PieceKind::Knight)
-    {
+    let entertainment = if delta <= NNUE_ENTERTAINMENT_NPM_DELTA {
         7
     } else {
         0
