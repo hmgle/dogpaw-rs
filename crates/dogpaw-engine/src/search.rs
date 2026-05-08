@@ -26,6 +26,8 @@ const LOW_PLY_HISTORY_SIZE: usize = 6;
 const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
+const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
+const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
 
@@ -2266,7 +2268,32 @@ fn qsearch(
         return 0;
     }
 
+    let original_alpha = alpha;
+    let key = position.key();
     let in_check = position.is_in_check(position.side_to_move());
+    let tt_depth = if in_check || checks_left > 0 {
+        TT_QSEARCH_CHECKS_DEPTH
+    } else {
+        TT_QSEARCH_NO_CHECKS_DEPTH
+    };
+    let tt_age = context.searcher.tt_age.load(AtomicOrdering::Relaxed);
+    let mut tt_move = Move::NONE;
+    let mut tt_eval = None;
+    if let Some(entry) = context.searcher.tt_probe(key) {
+        context.tthits += 1;
+        tt_move = entry.best_move;
+        tt_eval = entry.has_eval.then_some(entry.eval);
+        let tt_score = tt_score_to_value(entry.score, ply);
+        if entry.depth >= tt_depth {
+            match entry.bound {
+                Bound::Exact => return tt_score,
+                Bound::Lower if tt_score >= beta => return tt_score,
+                Bound::Upper if tt_score <= alpha => return tt_score,
+                _ => {}
+            }
+        }
+    }
+
     if in_check {
         let mut evasions = position.generate_legal_moves_mut(false);
         if evasions.is_empty() {
@@ -2274,8 +2301,9 @@ fn qsearch(
             return -MATE + ply as i32;
         }
 
-        order_moves(position, &mut evasions, Move::NONE, context, ply, prev_move);
+        order_moves(position, &mut evasions, tt_move, context, ply, prev_move);
         let mut best_score = -INF;
+        let mut best_move = Move::NONE;
         let mut best_pv = Vec::new();
         for mv in evasions {
             if context.should_stop() {
@@ -2300,6 +2328,7 @@ fn qsearch(
             }
             if score > best_score {
                 best_score = score;
+                best_move = mv;
                 best_pv.clear();
                 best_pv.push(mv);
                 best_pv.extend(child_pv);
@@ -2311,11 +2340,38 @@ fn qsearch(
             }
         }
         *pv = best_pv;
+        if !context.should_stop() {
+            let bound = if best_score <= original_alpha {
+                Bound::Upper
+            } else if best_score >= beta {
+                Bound::Lower
+            } else {
+                Bound::Exact
+            };
+            context.searcher.tt_store(
+                key,
+                tt_depth,
+                value_to_tt_score(best_score, ply),
+                None,
+                best_move,
+                bound,
+                tt_age,
+            );
+        }
         return best_score;
     }
 
-    let stand_pat = context.searcher.static_eval_pair(position).1;
+    let (raw_eval, stand_pat) = static_eval_pair_for_node(position, context, tt_eval);
     if stand_pat >= beta {
+        context.searcher.tt_store(
+            key,
+            tt_depth,
+            value_to_tt_score(stand_pat, ply),
+            Some(raw_eval),
+            Move::NONE,
+            Bound::Lower,
+            tt_age,
+        );
         return stand_pat;
     }
     alpha = alpha.max(stand_pat);
@@ -2326,7 +2382,7 @@ fn qsearch(
         return stand_pat;
     }
 
-    order_moves(position, &mut moves, Move::NONE, context, ply, prev_move);
+    order_moves(position, &mut moves, tt_move, context, ply, prev_move);
     if stand_pat >= beta - 110 {
         for &mv in &moves {
             if !position.see_sign_legal_capture(mv, 0) {
@@ -2347,12 +2403,24 @@ fn qsearch(
             );
             position.undo_move();
             if score >= beta + 110 {
+                if !context.should_stop() {
+                    context.searcher.tt_store(
+                        key,
+                        tt_depth,
+                        value_to_tt_score(score, ply),
+                        Some(raw_eval),
+                        mv,
+                        Bound::Lower,
+                        tt_age,
+                    );
+                }
                 return score;
             }
         }
     }
 
     let mut best_score = stand_pat;
+    let mut best_move = Move::NONE;
     let mut best_pv = Vec::new();
     for mv in moves {
         if context.should_stop() {
@@ -2380,6 +2448,7 @@ fn qsearch(
         }
         if score > best_score {
             best_score = score;
+            best_move = mv;
             best_pv.clear();
             best_pv.push(mv);
             best_pv.extend(child_pv);
@@ -2432,6 +2501,7 @@ fn qsearch(
             }
             if score > best_score {
                 best_score = score;
+                best_move = mv;
                 best_pv.clear();
                 best_pv.push(mv);
                 best_pv.extend(child_pv);
@@ -2444,6 +2514,24 @@ fn qsearch(
         }
     }
     *pv = best_pv;
+    if !context.should_stop() {
+        let bound = if best_score <= original_alpha {
+            Bound::Upper
+        } else if best_score >= beta {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        context.searcher.tt_store(
+            key,
+            tt_depth,
+            value_to_tt_score(best_score, ply),
+            Some(raw_eval),
+            best_move,
+            bound,
+            tt_age,
+        );
+    }
     best_score
 }
 
