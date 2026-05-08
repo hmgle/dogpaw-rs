@@ -2565,7 +2565,6 @@ fn order_moves(
         if *mv == tt_move {
             score += 100_000;
         }
-        let gives_check = position.gives_check(*mv);
         if let Some(captured) = position.piece_at(mv.to()) {
             let moved = position.piece_at(mv.from()).expect("move piece");
             let see_score = capture_order_see_score(position, moved, *mv, captured.kind);
@@ -2574,9 +2573,6 @@ fn order_moves(
                 + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
             if see_score < 0 {
                 score += see_score * 8;
-            }
-            if gives_check {
-                score += 48;
             }
         } else {
             let moved = position.piece_at(mv.from()).expect("move piece");
@@ -2604,9 +2600,6 @@ fn order_moves(
                 && (to_least == 0 || to_least >= mover_value)
             {
                 score += 128;
-            }
-            if gives_check {
-                score += 48;
             }
         }
         -score
