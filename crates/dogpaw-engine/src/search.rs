@@ -2327,7 +2327,7 @@ fn qsearch(
     }
 
     order_moves(position, &mut moves, Move::NONE, context, ply, prev_move);
-    if !position.is_in_check(position.side_to_move()) && stand_pat >= beta - 110 {
+    if stand_pat >= beta - 110 {
         for &mv in &moves {
             if !position.see_sign_legal_capture(mv, 0) {
                 continue;
