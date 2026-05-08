@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dogpaw_engine::{
-    Color, Move, OptionKind, Options, Position, STARTPOS_FEN, SearchLimits, SearchReport,
-    SearchStopper, Searcher, warmup_attack_tables,
+    Color, MATE, MATE_SCORE, Move, OptionKind, Options, Position, STARTPOS_FEN, SearchLimits,
+    SearchReport, SearchStopper, Searcher, warmup_attack_tables,
 };
 
 static OUTPUT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -344,12 +344,13 @@ fn make_reporter() -> dogpaw_engine::search::Reporter {
             .map(|mv| mv.uci())
             .collect::<Vec<_>>()
             .join(" ");
+        let score = format_score(report.score);
         send_line!(
-            "info depth {} seldepth {} multipv {} score cp {} nodes {} nps {} hashfull {} tthits {} qnodes {} betacuts {} time {} pv {}",
+            "info depth {} seldepth {} multipv {} score {} nodes {} nps {} hashfull {} tthits {} qnodes {} betacuts {} time {} pv {}",
             report.depth,
             report.seldepth,
             report.pv_index,
-            report.score,
+            score,
             report.nodes,
             report.nps,
             report.hashfull,
@@ -360,6 +361,18 @@ fn make_reporter() -> dogpaw_engine::search::Reporter {
             pv
         );
     })
+}
+
+fn format_score(score: i32) -> String {
+    if score > MATE_SCORE {
+        let plies = (MATE - score).max(1);
+        format!("mate {}", (plies + 1) / 2)
+    } else if score < -MATE_SCORE {
+        let plies = (MATE + score).max(1);
+        format!("mate -{}", (plies + 1) / 2)
+    } else {
+        format!("cp {score}")
+    }
 }
 
 #[cfg(test)]

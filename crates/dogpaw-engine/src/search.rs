@@ -16,8 +16,8 @@ use crate::nnue::{DEFAULT_NNUE_FILE_NAME, NnueError, NnueNetwork, NnueStatus, Nn
 use crate::options::Options;
 
 const INF: i32 = 30_000;
-const MATE: i32 = 29_000;
-const MATE_SCORE: i32 = MATE - 1_000;
+pub const MATE: i32 = 29_000;
+pub const MATE_SCORE: i32 = MATE - 1_000;
 const MAX_KILLER_PLY: usize = 128;
 const MAX_HISTORY: i32 = 16_384;
 const MAX_CORRECTION: i32 = 1_024;

@@ -10,7 +10,7 @@ pub use board::{
 };
 pub use nnue::{NnueError, NnueNetwork, NnueStatus, NnueTrace};
 pub use options::{OptionDefinition, OptionKind, Options};
-pub use search::{SearchLimits, SearchReport, SearchStopper, Searcher};
+pub use search::{MATE, MATE_SCORE, SearchLimits, SearchReport, SearchStopper, Searcher};
 
 pub fn warmup_attack_tables() {
     attacks::warmup();
