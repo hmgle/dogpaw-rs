@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{
@@ -11,7 +12,9 @@ use parking_lot::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use crate::board::{BOARD_LEN, Color, EvalDetails, Move, PieceKind, Position, RepetitionResult};
+use crate::board::{
+    BOARD_LEN, Color, EvalDetails, Move, Piece, PieceKind, Position, RepetitionResult, Square,
+};
 use crate::nnue::{DEFAULT_NNUE_FILE_NAME, NnueError, NnueNetwork, NnueStatus, NnueTrace};
 use crate::options::Options;
 
@@ -493,6 +496,142 @@ struct WorkerSummary {
     tthits: u64,
     beta_cuts: u64,
     seldepth: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MoveOrderContext {
+    side_to_move: Color,
+    prev_piece: Option<Piece>,
+    prev_to: Option<Square>,
+    prev2_piece: Option<Piece>,
+    prev2_to: Option<Square>,
+    pawn_key: u64,
+    killers: [Move; 2],
+    countermove: Move,
+    ply: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MoveEntry {
+    mv: Move,
+    piece: Piece,
+    captured_kind: Option<PieceKind>,
+    gives_check: bool,
+    quiet_score: i32,
+    capture_score: i32,
+    special_quiet: bool,
+    order_score: i32,
+}
+
+struct MainMovePicker {
+    moves: Vec<MoveEntry>,
+    tt_move: Move,
+    quiets_generated: bool,
+    index: usize,
+}
+
+impl MainMovePicker {
+    fn new(
+        position: &mut Position,
+        tt_move: Move,
+        context: &SearchContext,
+        order_context: &MoveOrderContext,
+        in_check: bool,
+    ) -> Self {
+        let mut picker = Self {
+            moves: Vec::with_capacity(128),
+            tt_move,
+            quiets_generated: in_check,
+            index: 0,
+        };
+
+        if in_check {
+            let moves = position.generate_legal_moves_mut(false);
+            picker.push_ordered(position, moves, tt_move, context, order_context);
+            return picker;
+        }
+
+        if !tt_move.is_none() && position.is_legal(tt_move) {
+            picker.push_tt_move(position, tt_move, context, order_context);
+        }
+
+        let mut captures = position.generate_legal_moves_mut(true);
+        captures.retain(|mv| *mv != tt_move);
+        picker.push_ordered(position, captures, Move::NONE, context, order_context);
+        picker
+    }
+
+    fn is_empty(&self) -> bool {
+        self.moves.is_empty()
+    }
+
+    fn next(
+        &mut self,
+        position: &mut Position,
+        context: &SearchContext,
+        order_context: &MoveOrderContext,
+    ) -> Option<(usize, MoveEntry)> {
+        if self.index == self.moves.len() && !self.quiets_generated {
+            self.append_quiets(position, context, order_context);
+        }
+        if self.index >= self.moves.len() {
+            return None;
+        }
+        let searched_index = self.index;
+        let entry = self.moves[self.index];
+        self.index += 1;
+        Some((searched_index, entry))
+    }
+
+    fn append_quiets(
+        &mut self,
+        position: &mut Position,
+        context: &SearchContext,
+        order_context: &MoveOrderContext,
+    ) {
+        let mut quiets = position.generate_legal_quiets_mut();
+        quiets.retain(|mv| *mv != self.tt_move);
+        self.push_ordered(position, quiets, Move::NONE, context, order_context);
+        self.quiets_generated = true;
+    }
+
+    fn push_tt_move(
+        &mut self,
+        position: &Position,
+        mv: Move,
+        context: &SearchContext,
+        order_context: &MoveOrderContext,
+    ) {
+        let heuristics = context.searcher.heuristics.lock();
+        self.moves.push(main_move_entry(
+            position,
+            mv,
+            mv,
+            &heuristics,
+            order_context,
+        ));
+    }
+
+    fn push_ordered(
+        &mut self,
+        position: &Position,
+        moves: Vec<Move>,
+        tt_move: Move,
+        context: &SearchContext,
+        order_context: &MoveOrderContext,
+    ) {
+        if moves.is_empty() {
+            return;
+        }
+
+        let heuristics = context.searcher.heuristics.lock();
+        let mut entries = moves
+            .into_iter()
+            .map(|mv| main_move_entry(position, mv, tt_move, &heuristics, order_context))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| Reverse(entry.order_score));
+        self.moves.extend(entries);
+    }
 }
 
 impl WorkerSummary {
@@ -1991,68 +2130,51 @@ fn negamax(
         }
     }
 
-    let mut moves = if in_check {
-        let mut moves = position.generate_legal_moves_mut(false);
-        order_moves(position, &mut moves, tt_move, context, ply, prev_move);
-        moves
-    } else {
-        ordered_tactical_moves(position, tt_move, context, ply, prev_move)
-    };
-    if moves.is_empty() {
-        if in_check {
-            return -MATE + ply as i32;
-        }
-        append_ordered_quiets(position, &mut moves, tt_move, context, ply, prev_move);
-        if moves.is_empty() {
-            return 0;
-        }
-    }
-
     let mut best_move = Move::NONE;
     let mut best_score = -INF;
     let mut best_pv = Vec::new();
-    let mut searched_quiets: Vec<(crate::board::Piece, Move)> = Vec::new();
-    let mut searched_captures: Vec<(crate::board::Piece, Move, PieceKind)> = Vec::new();
+    let mut searched_quiets: Vec<(Piece, Move)> = Vec::new();
+    let mut searched_captures: Vec<(Piece, Move, PieceKind)> = Vec::new();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
     let pawn_key = position.pawn_hash();
     let killers = context.killer_pair(ply);
     let countermove = prev_move
         .map(|prev| context.searcher.heuristics.lock().countermove(prev))
         .unwrap_or(Move::NONE);
-    let mut quiets_generated = in_check;
-    let mut move_index = 0_usize;
-    loop {
-        if move_index == moves.len() && !quiets_generated {
-            append_ordered_quiets(position, &mut moves, tt_move, context, ply, prev_move);
-            quiets_generated = true;
+    let order_context = MoveOrderContext {
+        side_to_move,
+        prev_piece,
+        prev_to,
+        prev2_piece,
+        prev2_to,
+        pawn_key,
+        killers,
+        countermove,
+        ply,
+    };
+    let mut move_picker = MainMovePicker::new(position, tt_move, context, &order_context, in_check);
+    if move_picker.is_empty() {
+        if in_check {
+            return -MATE + ply as i32;
         }
-        if move_index >= moves.len() {
-            break;
+        move_picker.append_quiets(position, context, &order_context);
+        if move_picker.is_empty() {
+            return 0;
         }
-        let mv = moves[move_index];
-        let searched_index = move_index;
-        move_index += 1;
+    }
+
+    while let Some((searched_index, entry)) = move_picker.next(position, context, &order_context) {
         if context.should_stop() {
             break;
         }
-        let move_piece = position.piece_at(mv.from()).expect("move piece");
-        let captured_kind = position.piece_at(mv.to()).map(|piece| piece.kind);
+        let mv = entry.mv;
+        let move_piece = entry.piece;
+        let captured_kind = entry.captured_kind;
         let is_quiet = captured_kind.is_none();
-        let gives_check = position.gives_check(mv);
-        let (quiet_score, capture_score) = {
-            let heuristics = context.searcher.heuristics.lock();
-            let quiet_score = heuristics.history_score(side_to_move, mv)
-                + heuristics.continuation_score(prev_piece, prev_to, move_piece, mv) * 2
-                + heuristics.continuation_score(prev2_piece, prev2_to, move_piece, mv)
-                + heuristics.low_ply_score(ply, mv) * 2
-                + heuristics.pawn_history_score(pawn_key, move_piece, mv) * 2;
-            let capture_score = captured_kind.map_or(0, |captured_kind| {
-                piece_value(captured_kind)
-                    + heuristics.capture_history_score(move_piece, mv, captured_kind)
-            });
-            (quiet_score, capture_score)
-        };
-        let special_quiet = mv == killers[0] || mv == killers[1] || mv == countermove;
+        let gives_check = entry.gives_check;
+        let quiet_score = entry.quiet_score;
+        let capture_score = entry.capture_score;
+        let special_quiet = entry.special_quiet;
 
         if futility_pruning && searched_index > 0 && is_quiet && !gives_check {
             continue;
@@ -2566,39 +2688,6 @@ fn static_eval_pair_for_node(
     context.searcher.static_eval_pair(position)
 }
 
-fn ordered_tactical_moves(
-    position: &mut Position,
-    tt_move: Move,
-    context: &SearchContext,
-    ply: u8,
-    prev_move: Option<Move>,
-) -> Vec<Move> {
-    let mut ordered = Vec::with_capacity(128);
-    if !tt_move.is_none() && position.is_legal(tt_move) {
-        ordered.push(tt_move);
-    }
-
-    let mut captures = position.generate_legal_moves_mut(true);
-    captures.retain(|mv| *mv != tt_move);
-    order_moves(position, &mut captures, Move::NONE, context, ply, prev_move);
-    ordered.extend(captures);
-    ordered
-}
-
-fn append_ordered_quiets(
-    position: &mut Position,
-    moves: &mut Vec<Move>,
-    tt_move: Move,
-    context: &SearchContext,
-    ply: u8,
-    prev_move: Option<Move>,
-) {
-    let mut quiets = position.generate_legal_quiets_mut();
-    quiets.retain(|mv| *mv != tt_move);
-    order_moves(position, &mut quiets, Move::NONE, context, ply, prev_move);
-    moves.extend(quiets);
-}
-
 fn order_moves(
     position: &Position,
     moves: &mut [Move],
@@ -2660,6 +2749,92 @@ fn order_moves(
         }
         -score
     });
+}
+
+fn main_move_entry(
+    position: &Position,
+    mv: Move,
+    tt_move: Move,
+    heuristics: &SearchHeuristics,
+    order_context: &MoveOrderContext,
+) -> MoveEntry {
+    let piece = position.piece_at(mv.from()).expect("move piece");
+    let captured_kind = position.piece_at(mv.to()).map(|captured| captured.kind);
+    let gives_check = position.gives_check(mv);
+    let mut quiet_score = 0;
+    let mut capture_score = 0;
+    let mut order_score = 0_i32;
+
+    if mv == tt_move {
+        order_score += 100_000;
+    }
+
+    if let Some(captured_kind) = captured_kind {
+        let captured_value = piece_value(captured_kind);
+        let see_score = capture_order_see_score(position, piece, mv, captured_kind);
+        capture_score = captured_value + heuristics.capture_history_score(piece, mv, captured_kind);
+        order_score += 20_000 + captured_value * 16 - piece_value(piece.kind) / 8
+            + see_score * 4
+            + heuristics.capture_history_score(piece, mv, captured_kind) * 2;
+        if see_score < 0 {
+            order_score += see_score * 8;
+        }
+    } else {
+        if mv == order_context.killers[0] {
+            order_score += 9_000;
+        } else if mv == order_context.killers[1] {
+            order_score += 8_000;
+        }
+        if mv == order_context.countermove {
+            order_score += 7_000;
+        }
+        quiet_score = heuristics.history_score(order_context.side_to_move, mv)
+            + heuristics.continuation_score(
+                order_context.prev_piece,
+                order_context.prev_to,
+                piece,
+                mv,
+            ) * 2
+            + heuristics.continuation_score(
+                order_context.prev2_piece,
+                order_context.prev2_to,
+                piece,
+                mv,
+            )
+            + heuristics.low_ply_score(order_context.ply, mv) * 2
+            + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
+        order_score += quiet_score;
+
+        let mover_value = piece_value(piece.kind);
+        let from_least =
+            position.least_attacker_value(mv.from(), order_context.side_to_move.opposite());
+        let to_least = position.least_attacker_value_after_move(
+            mv.to(),
+            order_context.side_to_move.opposite(),
+            mv,
+        );
+        if to_least != 0 && to_least < mover_value {
+            order_score -= 96;
+        }
+        if from_least != 0 && from_least < mover_value && (to_least == 0 || to_least >= mover_value)
+        {
+            order_score += 128;
+        }
+    }
+
+    MoveEntry {
+        mv,
+        piece,
+        captured_kind,
+        gives_check,
+        quiet_score,
+        capture_score,
+        special_quiet: captured_kind.is_none()
+            && (mv == order_context.killers[0]
+                || mv == order_context.killers[1]
+                || mv == order_context.countermove),
+        order_score,
+    }
 }
 
 fn order_qsearch_captures(
