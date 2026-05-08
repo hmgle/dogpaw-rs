@@ -1991,11 +1991,16 @@ fn negamax(
         }
     }
 
-    let mut moves = position.generate_legal_moves_mut(false);
+    let moves = if in_check {
+        let mut moves = position.generate_legal_moves_mut(false);
+        order_moves(position, &mut moves, tt_move, context, ply, prev_move);
+        moves
+    } else {
+        ordered_staged_moves(position, tt_move, context, ply, prev_move)
+    };
     if moves.is_empty() {
         return if in_check { -MATE + ply as i32 } else { 0 };
     }
-    order_moves(position, &mut moves, tt_move, context, ply, prev_move);
 
     let mut best_move = Move::NONE;
     let mut best_score = -INF;
@@ -2541,6 +2546,30 @@ fn static_eval_pair_for_node(
         return (raw, context.searcher.corrected_static_eval(position, raw));
     }
     context.searcher.static_eval_pair(position)
+}
+
+fn ordered_staged_moves(
+    position: &mut Position,
+    tt_move: Move,
+    context: &SearchContext,
+    ply: u8,
+    prev_move: Option<Move>,
+) -> Vec<Move> {
+    let mut ordered = Vec::with_capacity(128);
+    if !tt_move.is_none() && position.is_legal(tt_move) {
+        ordered.push(tt_move);
+    }
+
+    let mut captures = position.generate_legal_moves_mut(true);
+    captures.retain(|mv| *mv != tt_move);
+    order_moves(position, &mut captures, Move::NONE, context, ply, prev_move);
+    ordered.extend(captures);
+
+    let mut quiets = position.generate_legal_quiets_mut();
+    quiets.retain(|mv| *mv != tt_move);
+    order_moves(position, &mut quiets, Move::NONE, context, ply, prev_move);
+    ordered.extend(quiets);
+    ordered
 }
 
 fn order_moves(

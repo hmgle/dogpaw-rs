@@ -1384,6 +1384,21 @@ impl Position {
         checks
     }
 
+    pub(crate) fn generate_legal_quiets_mut(&mut self) -> Vec<Move> {
+        let mut pseudo = Vec::with_capacity(128);
+        self.generate_pseudo_moves(false, &mut pseudo);
+        let mut quiets = Vec::with_capacity(pseudo.len());
+        for mv in pseudo {
+            if self.piece_at(mv.to()).is_some() {
+                continue;
+            }
+            if self.is_legal(mv) {
+                quiets.push(mv);
+            }
+        }
+        quiets
+    }
+
     pub(crate) fn is_legal(&self, mv: Move) -> bool {
         if mv.is_none() {
             return false;
