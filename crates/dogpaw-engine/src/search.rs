@@ -2382,7 +2382,7 @@ fn qsearch(
         return stand_pat;
     }
 
-    order_moves(position, &mut moves, tt_move, context, ply, prev_move);
+    order_qsearch_captures(position, &mut moves, tt_move, context);
     if stand_pat >= beta - 110 {
         for &mv in &moves {
             if !position.see_sign_legal_capture(mv, 0) {
@@ -2612,6 +2612,28 @@ fn order_moves(
                 score += 48;
             }
         }
+        -score
+    });
+}
+
+fn order_qsearch_captures(
+    position: &Position,
+    moves: &mut [Move],
+    tt_move: Move,
+    context: &SearchContext,
+) {
+    let heuristics = context.searcher.heuristics.lock();
+    moves.sort_by_cached_key(|mv| {
+        let mut score = 0_i32;
+        if *mv == tt_move {
+            score += 100_000;
+        }
+        let Some(captured) = position.piece_at(mv.to()) else {
+            return -score;
+        };
+        let moved = position.piece_at(mv.from()).expect("capture piece");
+        score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
+            + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
         -score
     });
 }
