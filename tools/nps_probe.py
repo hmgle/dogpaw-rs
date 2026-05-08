@@ -9,17 +9,23 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-INFO_RE = re.compile(
+DOGPAW_INFO_RE = re.compile(
     r"^info depth (?P<depth>\d+) seldepth (?P<seldepth>\d+) multipv (?P<multipv>\d+) "
-    r"score cp (?P<score>-?\d+) nodes (?P<nodes>\d+) nps (?P<nps>\d+) "
+    r"score (?P<score_kind>cp|mate) (?P<score>-?\d+) nodes (?P<nodes>\d+) nps (?P<nps>\d+) "
     r"hashfull (?P<hashfull>\d+) tthits (?P<tthits>\d+) qnodes (?P<qnodes>\d+) "
     r"betacuts (?P<betacuts>\d+) time (?P<time>\d+) pv(?P<pv>.*)$"
+)
+STOCKFISH_INFO_RE = re.compile(
+    r"^info depth (?P<depth>\d+) seldepth (?P<seldepth>\d+) multipv (?P<multipv>\d+) "
+    r"score (?P<score_kind>cp|mate)? ?(?P<score>-?\d+) nodes (?P<nodes>\d+) nps (?P<nps>\d+) "
+    r"(?:tbhits (?P<tbhits>\d+) )?time (?P<time>\d+) pv(?P<pv>.*)$"
 )
 
 
 @dataclass(frozen=True)
 class Engine:
     name: str
+    protocol: str
     path: Path
     workdir: Path | None
 
@@ -33,11 +39,18 @@ class Case:
 def parse_engine(value: str) -> Engine:
     parts = value.split("=", 1)
     if len(parts) == 2:
-        name, path = parts
+        name_part, path = parts
     else:
         path = value
-        name = Path(value).name
-    return Engine(name=name, path=Path(path), workdir=None)
+        name_part = Path(value).name
+    name_protocol = name_part.split(":", 1)
+    if len(name_protocol) == 2:
+        name, protocol = name_protocol
+    else:
+        name, protocol = name_protocol[0], "ucci"
+    if protocol not in {"ucci", "uci"}:
+        raise argparse.ArgumentTypeError(f"unsupported protocol {protocol!r}")
+    return Engine(name=name, protocol=protocol, path=Path(path), workdir=None)
 
 
 def parse_cases(path: Path) -> list[Case]:
@@ -64,12 +77,18 @@ def run_engine(engine: Engine, case: Case, args: argparse.Namespace) -> dict[str
     assert proc.stdin is not None
     assert proc.stdout is not None
 
+    handshake(proc, engine.protocol, args.timeout)
     for option in args.option:
         if "=" in option:
             name, value = option.split("=", 1)
-            proc.stdin.write(f"setoption {name} value {value}\n")
+            proc.stdin.write(f"setoption name {name} value {value}\n")
         else:
-            proc.stdin.write(f"setoption {option}\n")
+            proc.stdin.write(f"setoption name {option}\n")
+    if engine.protocol == "uci":
+        proc.stdin.write("setoption name UCI_Variant value xiangqi\n")
+    proc.stdin.write("isready\n")
+    proc.stdin.flush()
+    wait_for(proc, "readyok", args.timeout)
     proc.stdin.write(f"position fen {case.fen}\n")
     if args.depth is not None:
         proc.stdin.write(f"go depth {args.depth}\n")
@@ -86,7 +105,7 @@ def run_engine(engine: Engine, case: Case, args: argparse.Namespace) -> dict[str
         if not line:
             break
         line = line.strip()
-        match = INFO_RE.match(line)
+        match = DOGPAW_INFO_RE.match(line) or STOCKFISH_INFO_RE.match(line)
         if match:
             last_info = match.groupdict()
         if line.startswith("bestmove "):
@@ -117,6 +136,25 @@ def run_engine(engine: Engine, case: Case, args: argparse.Namespace) -> dict[str
         "time_ms": as_int("time"),
         "pv": last_info.get("pv", "").strip(),
     }
+
+
+def handshake(proc: subprocess.Popen[str], protocol: str, timeout: float) -> None:
+    assert proc.stdin is not None
+    proc.stdin.write(f"{protocol}\n")
+    proc.stdin.flush()
+    wait_for(proc, f"{protocol}ok", timeout)
+
+
+def wait_for(proc: subprocess.Popen[str], token: str, timeout: float) -> None:
+    assert proc.stdout is not None
+    started = time.monotonic()
+    while time.monotonic() - started < timeout:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        if line.strip() == token:
+            return
+    raise RuntimeError(f"timed out waiting for {token}")
 
 
 def markdown(rows: list[dict[str, object]], engines: list[Engine]) -> str:
@@ -157,12 +195,18 @@ def markdown(rows: list[dict[str, object]], engines: list[Engine]) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run fixed-time or fixed-depth UCCI NPS probes.")
-    parser.add_argument("--engine", action="append", required=True, type=parse_engine, help="NAME=PATH or PATH. Repeat to compare engines.")
+    parser = argparse.ArgumentParser(description="Run fixed-time or fixed-depth engine NPS probes.")
+    parser.add_argument(
+        "--engine",
+        action="append",
+        required=True,
+        type=parse_engine,
+        help="NAME[:ucci|uci]=PATH or PATH. Repeat to compare engines.",
+    )
     parser.add_argument("--fens", type=Path, default=Path("tools/benchmark_fens.txt"))
     parser.add_argument("--movetime", type=int, default=500, help="Movetime in milliseconds. Default: 500")
     parser.add_argument("--depth", type=int, help="Use fixed depth instead of movetime")
-    parser.add_argument("--option", action="append", default=["Threads=1", "Hash=64"], help="UCCI option, e.g. Threads=1. Repeatable.")
+    parser.add_argument("--option", action="append", default=["Threads=1", "Hash=64"], help="Engine option, e.g. Threads=1. Repeatable.")
     parser.add_argument("--json-out", type=Path)
     parser.add_argument("--markdown-out", type=Path)
     parser.add_argument("--timeout", type=float, default=30.0)
