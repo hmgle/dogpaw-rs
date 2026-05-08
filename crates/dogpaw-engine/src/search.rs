@@ -1928,7 +1928,7 @@ fn negamax(
                 prev_move,
             );
             for mv in capture_moves {
-                if !position.see_sign(mv, 0) {
+                if !position.see_sign_legal_capture(mv, 0) {
                     continue;
                 }
                 position
@@ -2330,7 +2330,7 @@ fn qsearch(
     order_moves(position, &mut moves, Move::NONE, context, ply, prev_move);
     if !position.is_in_check(position.side_to_move()) && stand_pat >= beta - 110 {
         for &mv in &moves {
-            if !position.see_sign(mv, 0) {
+            if !position.see_sign_legal_capture(mv, 0) {
                 continue;
             }
             position.do_move(mv).expect("legal capture");
@@ -2359,7 +2359,7 @@ fn qsearch(
         if context.should_stop() {
             break;
         }
-        if !position.see_sign(mv, 0) {
+        if !position.see_sign_legal_capture(mv, 0) {
             continue;
         }
         position.do_move(mv).expect("legal capture");

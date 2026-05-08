@@ -871,6 +871,13 @@ impl Position {
     }
 
     pub(crate) fn see(&self, mv: Move) -> i32 {
+        if !self.is_legal(mv) {
+            return 0;
+        }
+        self.see_legal_capture(mv)
+    }
+
+    pub(crate) fn see_legal_capture(&self, mv: Move) -> i32 {
         let from = mv.from();
         let to = mv.to();
         let Some(moved) = self.piece_at(from) else {
@@ -879,7 +886,7 @@ impl Position {
         let Some(captured) = self.piece_at(to) else {
             return 0;
         };
-        if moved.color == captured.color || !self.is_legal(mv) {
+        if moved.color == captured.color {
             return 0;
         }
 
@@ -926,6 +933,7 @@ impl Position {
         gain[0]
     }
 
+    #[cfg(test)]
     pub(crate) fn see_sign(&self, mv: Move, threshold: i32) -> bool {
         if let (Some(moved), Some(captured)) = (self.piece_at(mv.from()), self.piece_at(mv.to())) {
             if moved.color != captured.color
@@ -936,6 +944,17 @@ impl Position {
             }
         }
         self.see(mv) >= threshold
+    }
+
+    pub(crate) fn see_sign_legal_capture(&self, mv: Move, threshold: i32) -> bool {
+        if let (Some(moved), Some(captured)) = (self.piece_at(mv.from()), self.piece_at(mv.to())) {
+            if moved.color != captured.color
+                && see_piece_value(captured.kind) - see_piece_value(moved.kind) >= threshold
+            {
+                return true;
+            }
+        }
+        self.see_legal_capture(mv) >= threshold
     }
 
     pub(crate) fn gives_check(&self, mv: Move) -> bool {
