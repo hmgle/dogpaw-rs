@@ -2460,11 +2460,7 @@ fn qsearch(
         }
     }
     if checks_left > 0 {
-        let mut quiet_checks = position
-            .generate_legal_moves_mut(false)
-            .into_iter()
-            .filter(|mv| position.piece_at(mv.to()).is_none() && position.gives_check(*mv))
-            .collect::<Vec<_>>();
+        let mut quiet_checks = position.generate_legal_quiet_checks_mut();
         order_moves(
             position,
             &mut quiet_checks,
