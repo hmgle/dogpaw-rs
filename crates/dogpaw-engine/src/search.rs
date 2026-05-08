@@ -688,7 +688,7 @@ impl SearchContext {
         };
         let propagated = network.propagate_from_parent(
             position,
-            &parent_state,
+            parent_state,
             moved,
             mv.from(),
             mv.to(),

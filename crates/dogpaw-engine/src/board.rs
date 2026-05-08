@@ -519,10 +519,10 @@ impl Position {
 
     pub(crate) fn last_undo_snapshot(
         &self,
-    ) -> Option<(Piece, Option<Piece>, NnueAccumulatorState)> {
+    ) -> Option<(Piece, Option<Piece>, &NnueAccumulatorState)> {
         self.undo_stack
             .last()
-            .map(|undo| (undo.moved, undo.captured, undo.prev_nnue_state.clone()))
+            .map(|undo| (undo.moved, undo.captured, &undo.prev_nnue_state))
     }
 
     pub fn last_move(&self) -> Option<Move> {
