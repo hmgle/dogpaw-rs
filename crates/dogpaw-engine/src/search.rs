@@ -1991,15 +1991,21 @@ fn negamax(
         }
     }
 
-    let moves = if in_check {
+    let mut moves = if in_check {
         let mut moves = position.generate_legal_moves_mut(false);
         order_moves(position, &mut moves, tt_move, context, ply, prev_move);
         moves
     } else {
-        ordered_staged_moves(position, tt_move, context, ply, prev_move)
+        ordered_tactical_moves(position, tt_move, context, ply, prev_move)
     };
     if moves.is_empty() {
-        return if in_check { -MATE + ply as i32 } else { 0 };
+        if in_check {
+            return -MATE + ply as i32;
+        }
+        append_ordered_quiets(position, &mut moves, tt_move, context, ply, prev_move);
+        if moves.is_empty() {
+            return 0;
+        }
     }
 
     let mut best_move = Move::NONE;
@@ -2013,7 +2019,19 @@ fn negamax(
     let countermove = prev_move
         .map(|prev| context.searcher.heuristics.lock().countermove(prev))
         .unwrap_or(Move::NONE);
-    for (move_index, mv) in moves.into_iter().enumerate() {
+    let mut quiets_generated = in_check;
+    let mut move_index = 0_usize;
+    loop {
+        if move_index == moves.len() && !quiets_generated {
+            append_ordered_quiets(position, &mut moves, tt_move, context, ply, prev_move);
+            quiets_generated = true;
+        }
+        if move_index >= moves.len() {
+            break;
+        }
+        let mv = moves[move_index];
+        let searched_index = move_index;
+        move_index += 1;
         if context.should_stop() {
             break;
         }
@@ -2036,7 +2054,7 @@ fn negamax(
         };
         let special_quiet = mv == killers[0] || mv == killers[1] || mv == countermove;
 
-        if futility_pruning && move_index > 0 && is_quiet && !gives_check {
+        if futility_pruning && searched_index > 0 && is_quiet && !gives_check {
             continue;
         }
         if !pv_node && !in_check && is_quiet && !gives_check && depth <= 4 && !special_quiet {
@@ -2044,7 +2062,7 @@ fn negamax(
             if improving {
                 lmp_limit += 2;
             }
-            if move_index >= lmp_limit && quiet_score <= 0 {
+            if searched_index >= lmp_limit && quiet_score <= 0 {
                 continue;
             }
         }
@@ -2053,7 +2071,7 @@ fn negamax(
             && !is_quiet
             && !gives_check
             && depth <= 5
-            && move_index > 0
+            && searched_index > 0
             && alpha.abs() < MATE_SCORE
         {
             if let Some(static_eval) = static_eval {
@@ -2082,7 +2100,7 @@ fn negamax(
         } else {
             0
         };
-        let score = if move_index == 0 {
+        let score = if searched_index == 0 {
             -negamax(
                 position,
                 context,
@@ -2097,8 +2115,8 @@ fn negamax(
         } else {
             let mut search_depth = depth - 1 + extension;
             let mut reduced = false;
-            if depth >= 3 && move_index >= 3 && is_quiet && !in_check {
-                let mut reduction = lmr_reduction(depth, move_index as i32);
+            if depth >= 3 && searched_index >= 3 && is_quiet && !in_check {
+                let mut reduction = lmr_reduction(depth, searched_index as i32);
                 if special_quiet && reduction > 0 {
                     reduction -= 1;
                 }
@@ -2548,7 +2566,7 @@ fn static_eval_pair_for_node(
     context.searcher.static_eval_pair(position)
 }
 
-fn ordered_staged_moves(
+fn ordered_tactical_moves(
     position: &mut Position,
     tt_move: Move,
     context: &SearchContext,
@@ -2564,12 +2582,21 @@ fn ordered_staged_moves(
     captures.retain(|mv| *mv != tt_move);
     order_moves(position, &mut captures, Move::NONE, context, ply, prev_move);
     ordered.extend(captures);
+    ordered
+}
 
+fn append_ordered_quiets(
+    position: &mut Position,
+    moves: &mut Vec<Move>,
+    tt_move: Move,
+    context: &SearchContext,
+    ply: u8,
+    prev_move: Option<Move>,
+) {
     let mut quiets = position.generate_legal_quiets_mut();
     quiets.retain(|mv| *mv != tt_move);
     order_moves(position, &mut quiets, Move::NONE, context, ply, prev_move);
-    ordered.extend(quiets);
-    ordered
+    moves.extend(quiets);
 }
 
 fn order_moves(
