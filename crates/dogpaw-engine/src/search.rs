@@ -1,10 +1,12 @@
 use std::mem::size_of;
+use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
 };
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -166,7 +168,7 @@ impl SharedTranspositionTable {
 
     fn clear(&self) {
         for shard in &self.shards {
-            let mut clusters = shard.clusters.lock().expect("tt shard");
+            let mut clusters = shard.clusters.lock();
             for cluster in clusters.iter_mut() {
                 *cluster = TTCluster {
                     entries: [TTEntry::default(); TT_CLUSTER_SIZE],
@@ -183,7 +185,7 @@ impl SharedTranspositionTable {
         let mut used = 0;
         for index in 0..sample {
             let (shard_index, local_index) = self.shard_and_local(index as u64);
-            let clusters = self.shards[shard_index].clusters.lock().expect("tt shard");
+            let clusters = self.shards[shard_index].clusters.lock();
             for entry in clusters[local_index].entries {
                 if entry.key != 0 {
                     used += 1;
@@ -195,7 +197,7 @@ impl SharedTranspositionTable {
 
     fn probe(&self, key: u64) -> Option<TTEntry> {
         let (shard_index, local_index) = self.shard_and_local(key);
-        let clusters = self.shards[shard_index].clusters.lock().expect("tt shard");
+        let clusters = self.shards[shard_index].clusters.lock();
         clusters[local_index]
             .entries
             .into_iter()
@@ -213,7 +215,7 @@ impl SharedTranspositionTable {
         age: u8,
     ) {
         let (shard_index, local_index) = self.shard_and_local(key);
-        let mut clusters = self.shards[shard_index].clusters.lock().expect("tt shard");
+        let mut clusters = self.shards[shard_index].clusters.lock();
         let cluster = &mut clusters[local_index];
         let mut replacement_index = 0;
         for index in 0..TT_CLUSTER_SIZE {
@@ -1342,7 +1344,18 @@ impl Searcher {
 
     fn evaluate_score(&self, position: &mut Position) -> Result<(i32, NnueTrace), NnueError> {
         match &self.nnue {
-            Some(nnue) => nnue.evaluate(position),
+            Some(nnue) => {
+                let (_score, mut trace) = nnue.evaluate(position)?;
+                let adjusted =
+                    adjust_nnue_score(position, adjusted_nnue_raw(position, &trace) / 16);
+                trace.final_score = adjusted;
+                trace.white_perspective = if position.side_to_move() == Color::White {
+                    adjusted
+                } else {
+                    -adjusted
+                };
+                Ok((adjusted, trace))
+            }
             None => Err(NnueError::Io("no nnue network is loaded".to_string())),
         }
     }
@@ -1370,7 +1383,7 @@ impl Searcher {
     }
 
     fn age_heuristics(&self) {
-        self.heuristics.lock().expect("heuristics lock").age();
+        self.heuristics.lock().age();
     }
 
     fn record_quiet_cutoff(
@@ -1388,23 +1401,20 @@ impl Searcher {
         searched_quiets: &[(crate::board::Piece, Move)],
         bonus: i32,
     ) {
-        self.heuristics
-            .lock()
-            .expect("heuristics lock")
-            .record_quiet_cutoff(
-                color,
-                prev_move,
-                prev_piece,
-                prev_to,
-                prev2_piece,
-                prev2_to,
-                pawn_key,
-                ply,
-                best_piece,
-                best_move,
-                searched_quiets,
-                bonus,
-            );
+        self.heuristics.lock().record_quiet_cutoff(
+            color,
+            prev_move,
+            prev_piece,
+            prev_to,
+            prev2_piece,
+            prev2_to,
+            pawn_key,
+            ply,
+            best_piece,
+            best_move,
+            searched_quiets,
+            bonus,
+        );
     }
 
     fn record_capture_cutoff(
@@ -1415,24 +1425,21 @@ impl Searcher {
         searched_captures: &[(crate::board::Piece, Move, PieceKind)],
         bonus: i32,
     ) {
-        self.heuristics
-            .lock()
-            .expect("heuristics lock")
-            .record_capture_cutoff(piece, best_move, captured, searched_captures, bonus);
+        self.heuristics.lock().record_capture_cutoff(
+            piece,
+            best_move,
+            captured,
+            searched_captures,
+            bonus,
+        );
     }
 
     fn correction_score(&self, key: u64, color: Color) -> i32 {
-        self.heuristics
-            .lock()
-            .expect("heuristics lock")
-            .correction_score(key, color)
+        self.heuristics.lock().correction_score(key, color)
     }
 
     fn update_correction(&self, key: u64, color: Color, bonus: i32) {
-        self.heuristics
-            .lock()
-            .expect("heuristics lock")
-            .update_correction(key, color, bonus);
+        self.heuristics.lock().update_correction(key, color, bonus);
     }
 
     fn search_root_serial(
@@ -2001,7 +2008,7 @@ fn negamax(
         let is_quiet = captured_kind.is_none();
         let gives_check = position.gives_check(mv);
         let (quiet_score, capture_score, countermove) = {
-            let heuristics = context.searcher.heuristics.lock().expect("heuristics lock");
+            let heuristics = context.searcher.heuristics.lock();
             let quiet_score = heuristics.history_score(side_to_move, mv)
                 + heuristics.continuation_score(prev_piece, prev_to, move_piece, mv) * 2
                 + heuristics.continuation_score(prev2_piece, prev2_to, move_piece, mv)
@@ -2150,6 +2157,10 @@ fn negamax(
         };
         position.undo_move();
 
+        if context.should_stop() {
+            return 0;
+        }
+
         if score > best_score {
             best_score = score;
             best_move = mv;
@@ -2281,6 +2292,9 @@ fn qsearch(
                 &mut child_pv,
             );
             position.undo_move();
+            if context.should_stop() {
+                return 0;
+            }
             if score > best_score {
                 best_score = score;
                 best_pv.clear();
@@ -2358,6 +2372,9 @@ fn qsearch(
             &mut child_pv,
         );
         position.undo_move();
+        if context.should_stop() {
+            return 0;
+        }
         if score > best_score {
             best_score = score;
             best_pv.clear();
@@ -2405,6 +2422,9 @@ fn qsearch(
                 &mut child_pv,
             );
             position.undo_move();
+            if context.should_stop() {
+                return 0;
+            }
             if score > best_score {
                 best_score = score;
                 best_pv.clear();
@@ -2445,7 +2465,7 @@ fn order_moves(
     let side = position.side_to_move();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
     let pawn_key = position.pawn_hash();
-    let heuristics = context.searcher.heuristics.lock().expect("heuristics lock");
+    let heuristics = context.searcher.heuristics.lock();
     let countermove = position
         .last_move()
         .map(|prev| heuristics.countermove(prev))
@@ -2527,6 +2547,55 @@ fn piece_value(kind: PieceKind) -> i32 {
         PieceKind::Bishop => 200,
         PieceKind::King => 10_000,
     }
+}
+
+fn adjusted_nnue_raw(position: &Position, trace: &NnueTrace) -> i32 {
+    let delta = (non_pawn_material_for(position, Color::White)
+        - non_pawn_material_for(position, Color::Black))
+    .abs();
+    let entertainment = if delta <= piece_value(PieceKind::Bishop) - piece_value(PieceKind::Knight)
+    {
+        7
+    } else {
+        0
+    };
+    let material_weight = 128 - entertainment;
+    let positional_weight = 128 + entertainment;
+    (material_weight * trace.psqt + positional_weight * trace.positional) / 128
+}
+
+fn adjust_nnue_score(position: &Position, score: i32) -> i32 {
+    let scale =
+        903 + 32 * piece_count(position, PieceKind::Pawn) + 32 * non_pawn_material(position) / 1024;
+    score * scale / 1024
+}
+
+fn non_pawn_material(position: &Position) -> i32 {
+    let mut total = 0;
+    for side in Color::ALL {
+        total += non_pawn_material_for(position, side);
+    }
+    total
+}
+
+fn non_pawn_material_for(position: &Position, side: Color) -> i32 {
+    [
+        PieceKind::Rook,
+        PieceKind::Knight,
+        PieceKind::Cannon,
+        PieceKind::Advisor,
+        PieceKind::Bishop,
+    ]
+    .iter()
+    .map(|kind| piece_value(*kind) * position.piece_counts()[side.index()][kind.index()] as i32)
+    .sum()
+}
+
+fn piece_count(position: &Position, kind: PieceKind) -> i32 {
+    Color::ALL
+        .iter()
+        .map(|side| position.piece_counts()[side.index()][kind.index()] as i32)
+        .sum()
 }
 
 fn material_eval(position: &Position) -> i32 {
