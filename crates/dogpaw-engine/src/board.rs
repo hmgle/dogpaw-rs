@@ -614,10 +614,22 @@ impl Position {
     }
 
     pub fn do_move(&mut self, mv: Move) -> Result<(), MoveError> {
-        self.do_move_internal(mv, true)
+        self.do_move_internal(mv, None)
     }
 
-    fn do_move_internal(&mut self, mv: Move, record_gave_check: bool) -> Result<(), MoveError> {
+    pub(crate) fn do_move_with_check_hint(
+        &mut self,
+        mv: Move,
+        gave_check: bool,
+    ) -> Result<(), MoveError> {
+        self.do_move_internal(mv, Some(gave_check))
+    }
+
+    fn do_move_internal(
+        &mut self,
+        mv: Move,
+        gave_check_hint: Option<bool>,
+    ) -> Result<(), MoveError> {
         let from = mv.from();
         let to = mv.to();
         let moved = self.board[from.index()]
@@ -630,7 +642,7 @@ impl Position {
                 return Err(MoveError::IllegalMove(mv.uci()));
             }
         }
-        let gave_check = record_gave_check && self.gives_check(mv);
+        let gave_check = gave_check_hint.unwrap_or_else(|| self.gives_check(mv));
 
         let captured = self.board[to.index()];
         let undo = Undo {
@@ -2225,7 +2237,7 @@ mod tests {
         let mover = trial.side_to_move;
         let mut legal = Vec::new();
         for mv in pseudo {
-            if trial.do_move_internal(mv, false).is_ok() {
+            if trial.do_move_internal(mv, Some(false)).is_ok() {
                 if !trial.is_in_check(mover) {
                     legal.push(mv);
                 }

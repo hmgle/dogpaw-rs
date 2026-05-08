@@ -1931,7 +1931,9 @@ fn negamax(
                 if !position.see_sign(mv, 0) {
                     continue;
                 }
-                position.do_move(mv).expect("legal capture");
+                position
+                    .do_move_with_check_hint(mv, position.gives_check(mv))
+                    .expect("legal capture");
                 context.propagate_move(position, mv);
                 let mut child_pv = Vec::new();
                 let mut score = -qsearch(
@@ -2055,7 +2057,9 @@ fn negamax(
             }
         }
 
-        position.do_move(mv).expect("legal move");
+        position
+            .do_move_with_check_hint(mv, gives_check)
+            .expect("legal move");
         context.propagate_move(position, mv);
         let mut child_pv = Vec::new();
         let extension = if mv == tt_move
@@ -2408,7 +2412,9 @@ fn qsearch(
             if context.should_stop() {
                 break;
             }
-            position.do_move(mv).expect("legal quiet check");
+            position
+                .do_move_with_check_hint(mv, true)
+                .expect("legal quiet check");
             context.propagate_move(position, mv);
             let mut child_pv = Vec::new();
             let score = -qsearch(
