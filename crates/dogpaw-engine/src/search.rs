@@ -2001,6 +2001,9 @@ fn negamax(
     let mut searched_captures: Vec<(crate::board::Piece, Move, PieceKind)> = Vec::new();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
     let pawn_key = position.pawn_hash();
+    let countermove = prev_move
+        .map(|prev| context.searcher.heuristics.lock().countermove(prev))
+        .unwrap_or(Move::NONE);
     for (move_index, mv) in moves.into_iter().enumerate() {
         if context.should_stop() {
             break;
@@ -2009,7 +2012,7 @@ fn negamax(
         let captured_kind = position.piece_at(mv.to()).map(|piece| piece.kind);
         let is_quiet = captured_kind.is_none();
         let gives_check = position.gives_check(mv);
-        let (quiet_score, capture_score, countermove) = {
+        let (quiet_score, capture_score) = {
             let heuristics = context.searcher.heuristics.lock();
             let quiet_score = heuristics.history_score(side_to_move, mv)
                 + heuristics.continuation_score(prev_piece, prev_to, move_piece, mv) * 2
@@ -2020,10 +2023,7 @@ fn negamax(
                 piece_value(captured_kind)
                     + heuristics.capture_history_score(move_piece, mv, captured_kind)
             });
-            let countermove = prev_move
-                .map(|prev| heuristics.countermove(prev))
-                .unwrap_or(Move::NONE);
-            (quiet_score, capture_score, countermove)
+            (quiet_score, capture_score)
         };
         let special_quiet = mv == context.killer_pair(ply)[0]
             || mv == context.killer_pair(ply)[1]
