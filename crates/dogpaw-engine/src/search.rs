@@ -29,6 +29,7 @@ const LOW_PLY_HISTORY_SIZE: usize = 6;
 const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
+const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
@@ -249,9 +250,11 @@ impl SharedTranspositionTable {
         }
 
         let candidate = cluster.entries[replacement_index];
+        let exact_with_depth_margin = matches!(bound, Bound::Exact)
+            && depth + TT_EXACT_REPLACE_DEPTH_MARGIN >= candidate.depth;
         if candidate.age != age
             || candidate.depth <= depth
-            || matches!(bound, Bound::Exact)
+            || exact_with_depth_margin
             || candidate.key != key
         {
             let move_to_store = if best_move.is_none() && candidate.key == key {
@@ -815,8 +818,13 @@ impl SearchContext {
     }
 
     fn visit_qnode(&mut self, ply: u8) {
+        self.nodes += 1;
         self.qnodes += 1;
         self.seldepth = self.seldepth.max(ply);
+        self.pending_global_nodes += 1;
+        if self.pending_global_nodes >= NODE_FLUSH_INTERVAL {
+            self.flush_global_nodes();
+        }
     }
 
     fn propagate_move(&self, position: &mut Position, mv: Move) {
@@ -1858,6 +1866,10 @@ fn negamax(
     let side_to_move = position.side_to_move();
     let key = position.key();
     let tt_age = context.searcher.tt_age.load(AtomicOrdering::Relaxed);
+    let in_check = position.is_in_check(side_to_move);
+    if in_check {
+        depth += 1;
+    }
     let (mut tt_move, tt_score, tt_bound, tt_depth, tt_eval) =
         if let Some(entry) = context.searcher.tt_probe(key) {
             context.tthits += 1;
@@ -1881,10 +1893,6 @@ fn negamax(
             (Move::NONE, 0, Bound::Upper, 0, None)
         };
 
-    let in_check = position.is_in_check(side_to_move);
-    if in_check {
-        depth += 1;
-    }
     if depth <= 0 {
         return qsearch(
             position,
@@ -2376,7 +2384,7 @@ fn negamax(
     if !in_check && !matches!(bound, Bound::Lower) && beta.abs() < MATE_SCORE {
         let raw_eval = static_eval_raw
             .unwrap_or_else(|| static_eval_pair_for_node(position, context, tt_eval).0);
-        let delta = alpha - raw_eval;
+        let delta = best_score - raw_eval;
         let mut bonus = delta * depth.max(1);
         if bonus > 0 {
             bonus = bonus.min(96);
@@ -3341,5 +3349,31 @@ mod tests {
         assert!(entry.has_eval);
         assert_eq!(entry.eval, 123);
         assert_eq!(entry.score, 20);
+    }
+
+    #[test]
+    fn tt_store_does_not_replace_much_deeper_entry_with_shallow_exact() {
+        let tt = SharedTranspositionTable::new(1);
+        let key = 42;
+        tt.store(key, 8, 80, None, Move::NONE, Bound::Lower, 1);
+        tt.store(key, 5, 50, None, Move::NONE, Bound::Exact, 1);
+
+        let entry = tt.probe(key).expect("tt entry");
+        assert_eq!(entry.depth, 8);
+        assert_eq!(entry.score, 80);
+        assert!(matches!(entry.bound, Bound::Lower));
+    }
+
+    #[test]
+    fn tt_store_replaces_near_depth_entry_with_exact() {
+        let tt = SharedTranspositionTable::new(1);
+        let key = 42;
+        tt.store(key, 7, 70, None, Move::NONE, Bound::Lower, 1);
+        tt.store(key, 5, 50, None, Move::NONE, Bound::Exact, 1);
+
+        let entry = tt.probe(key).expect("tt entry");
+        assert_eq!(entry.depth, 5);
+        assert_eq!(entry.score, 50);
+        assert!(matches!(entry.bound, Bound::Exact));
     }
 }
