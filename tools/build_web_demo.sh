@@ -8,6 +8,14 @@ DIST_DIR="${REPO_ROOT}/web/dist"
 WASM_INPUT="${REPO_ROOT}/target/wasm32-unknown-unknown/release/dogpaw_wasm.wasm"
 NNUE_FILE="${REPO_ROOT}/assets/xiangqi-c07e94a5c7cb.nnue"
 EXPECTED_WBG="0.2.118"
+DEMO_ASSETS=(
+  index.html
+  viewer.html
+  app.js
+  viewer.js
+  sound.js
+  styles.css
+)
 
 if ! command -v wasm-bindgen >/dev/null 2>&1; then
   cat >&2 <<EOF
@@ -41,11 +49,9 @@ wasm-bindgen \
 
 cp "${NNUE_FILE}" "${DIST_DIR}/"
 gzip -c -9 "${NNUE_FILE}" > "${DIST_DIR}/$(basename "${NNUE_FILE}").gz"
-cp "${REPO_ROOT}/web/demo/index.html" "${DIST_DIR}/"
-cp "${REPO_ROOT}/web/demo/viewer.html" "${DIST_DIR}/"
-cp "${REPO_ROOT}/web/demo/app.js" "${DIST_DIR}/"
-cp "${REPO_ROOT}/web/demo/viewer.js" "${DIST_DIR}/"
-cp "${REPO_ROOT}/web/demo/styles.css" "${DIST_DIR}/"
+for asset in "${DEMO_ASSETS[@]}"; do
+  cp "${REPO_ROOT}/web/demo/${asset}" "${DIST_DIR}/"
+done
 
 cat <<EOF
 web demo built in:

@@ -58,6 +58,7 @@ Source files live in:
 - `web/demo/app.js`
 - `web/demo/viewer.html`
 - `web/demo/viewer.js`
+- `web/demo/sound.js`
 - `web/demo/styles.css`
 
 Generated output lands in:
@@ -70,6 +71,7 @@ Generated output lands in:
 - `web/dist/app.js`
 - `web/dist/viewer.html`
 - `web/dist/viewer.js`
+- `web/dist/sound.js`
 - `web/dist/styles.css`
 
 ## Match Viewer
