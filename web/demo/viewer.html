@@ -30,7 +30,13 @@
                 <p class="meta-label">当前对局</p>
                 <p id="viewer-title" class="turn-banner">等待加载 games.jsonl</p>
               </div>
-              <span class="card-kicker" id="ply-count">0 / 0</span>
+              <div class="board-tools">
+                <span class="card-kicker" id="ply-count">0 / 0</span>
+                <button id="viewer-flip-btn" type="button" class="tool-button"
+                        title="翻转棋盘" aria-label="翻转棋盘">⇅</button>
+                <button id="viewer-sound-toggle-btn" type="button" class="tool-button"
+                        title="音效开关" aria-label="音效开关">声</button>
+              </div>
             </div>
 
             <div class="board-shell">
