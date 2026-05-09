@@ -5,7 +5,8 @@ const RANKS = 10;
 const MIN_PIECE_SIZE = 34;
 const MAX_PIECE_SIZE = 142;
 const BOARD_WIDTH_PER_PIECE = 6.8;
-const MAX_PIECE_GRID_FILL = 1.52;
+const BOARD_GRID_INSET_PER_PIECE = 1.1;
+const MAX_PIECE_GRID_FILL = 0.92;
 const START_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
 const NNUE_FILE = "./xiangqi-c07e94a5c7cb.nnue";
 const COMPRESSED_NNUE_FILE = `${NNUE_FILE}.gz`;
@@ -1005,14 +1006,20 @@ function syncBoardPieceSize(board) {
   }
 
   const targetPieceSize = width / BOARD_WIDTH_PER_PIECE;
-  const safePieceSize = (width * MAX_PIECE_GRID_FILL) / (8 + MAX_PIECE_GRID_FILL);
+  const safePieceSize =
+    (width * MAX_PIECE_GRID_FILL) /
+    (8 + BOARD_GRID_INSET_PER_PIECE * MAX_PIECE_GRID_FILL);
   const pieceSize = Math.floor(
     Math.min(safePieceSize, MAX_PIECE_SIZE, Math.max(MIN_PIECE_SIZE, targetPieceSize)),
   );
-  const height = Math.round(pieceSize + ((width - pieceSize) * 9) / 8);
+  const gridInset = pieceSize * BOARD_GRID_INSET_PER_PIECE;
+  const gridSpacing = (width - gridInset) / 8;
+  const height = Math.round(gridInset + ((width - gridInset) * 9) / 8);
+  board.style.setProperty("--piece-size", `${pieceSize}px`);
   board.style.setProperty("--board-piece-size", `${pieceSize}px`);
   board.style.setProperty("--board-piece-pad", `${Math.round(pieceSize * 0.55)}px`);
-  board.style.setProperty("--board-grid-inset", `${Math.round(pieceSize * 1.1)}px`);
+  board.style.setProperty("--board-grid-inset", `${Math.round(gridInset)}px`);
+  board.style.setProperty("--piece-hit", `${Math.floor(Math.min(pieceSize + 12, gridSpacing * 0.96))}px`);
   board.style.setProperty("--piece-border-width", `${Math.max(2.5, pieceSize * 0.035).toFixed(2)}px`);
   board.style.setProperty("--piece-font-size", `${Math.round(pieceSize * 0.56)}px`);
   board.style.setProperty("--piece-groove-width", `${Math.max(1, pieceSize * 0.018).toFixed(2)}px`);
