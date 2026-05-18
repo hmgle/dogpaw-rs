@@ -1,9 +1,12 @@
+import { bindSoundUnlock, sound, syncSoundToggleButton, toggleSound } from "./sound.js";
+
 const FILES = 9;
 const RANKS = 10;
 const MIN_PIECE_SIZE = 34;
 const MAX_PIECE_SIZE = 142;
 const BOARD_WIDTH_PER_PIECE = 6.8;
-const MAX_PIECE_GRID_FILL = 1.52;
+const BOARD_GRID_INSET_PER_PIECE = 1.1;
+const MAX_PIECE_GRID_FILL = 0.92;
 const START_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
 
 const PIECE_GLYPHS = {
@@ -54,6 +57,8 @@ const refs = {
   prevBtn: document.getElementById("prev-ply-btn"),
   nextBtn: document.getElementById("next-ply-btn"),
   lastBtn: document.getElementById("last-ply-btn"),
+  flipBtn: document.getElementById("viewer-flip-btn"),
+  soundToggleBtn: document.getElementById("viewer-sound-toggle-btn"),
   gotoBtn: document.getElementById("goto-ply-btn"),
   plyInput: document.getElementById("ply-input"),
   plyCount: document.getElementById("ply-count"),
@@ -74,6 +79,8 @@ const state = {
   boardOrientation: "white",
   sourceName: "",
 };
+
+bindSoundUnlock();
 
 if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => {
@@ -121,6 +128,16 @@ refs.nextBtn.addEventListener("click", () => {
 refs.lastBtn.addEventListener("click", () => {
   gotoPly(currentGame()?.moves.length ?? 0);
 });
+
+refs.flipBtn.addEventListener("click", () => {
+  state.boardOrientation = oppositeSide(state.boardOrientation);
+  render();
+});
+
+refs.soundToggleBtn.addEventListener("click", () => {
+  toggleSound(refs.soundToggleBtn);
+});
+syncSoundToggleButton(refs.soundToggleBtn);
 
 refs.gotoBtn.addEventListener("click", () => {
   gotoPly(Number(refs.plyInput.value));
@@ -246,6 +263,7 @@ function buildReplayPositions(game) {
       sideToMove: start.sideToMove,
       move: null,
       captured: null,
+      inCheck: isSideInCheck(start.board, start.sideToMove),
       fen: game.startFen,
     },
   ];
@@ -271,6 +289,7 @@ function buildReplayPositions(game) {
         piece: movedPiece,
       },
       captured,
+      inCheck: isSideInCheck(nextBoard, sideToMove),
       fen: boardToFen(nextBoard, sideToMove),
     });
     board = nextBoard;
@@ -285,9 +304,24 @@ function gotoPly(value) {
     return;
   }
 
+  const previousPly = state.plyIndex;
   const nextPly = clamp(Number.isFinite(value) ? Math.trunc(value) : 0, 0, game.moves.length);
   state.plyIndex = nextPly;
   render();
+  playReplaySound(previousPly, nextPly);
+}
+
+function playReplaySound(previousPly, nextPly) {
+  if (nextPly <= previousPly) {
+    return;
+  }
+
+  const position = state.positions[nextPly];
+  if (!position?.move) {
+    return;
+  }
+
+  sound.play(position.inCheck ? "check" : position.captured ? "capture" : "move");
 }
 
 function currentGame() {
@@ -323,7 +357,13 @@ function renderBoard() {
           const { x, y } = displayPercent(square);
           const isLastMove =
             position.move && (position.move.from === square || position.move.to === square);
-          const classes = ["board-spot", piece ? "occupied" : "", isLastMove ? "last-move" : ""]
+          const isCheckKing = findCheckedKingSquare(position) === square;
+          const classes = [
+            "board-spot",
+            piece ? "occupied" : "",
+            isLastMove ? "last-move" : "",
+            isCheckKing ? "check-king" : "",
+          ]
             .filter(Boolean)
             .join(" ");
           const pieceMarkup = piece
@@ -591,6 +631,132 @@ function boardToFen(board, sideToMove) {
   return `${rows.join("/")} ${sideToMove === "black" ? "b" : "w"} - - 0 1`;
 }
 
+function isSideInCheck(board, side) {
+  const kingPiece = side === "white" ? "K" : "k";
+  const kingSquare = board.findIndex((piece) => piece === kingPiece);
+  if (kingSquare < 0) {
+    return false;
+  }
+
+  const attackerSide = oppositeSide(side);
+  return board.some((piece, square) => {
+    return piece && pieceSide(piece) === attackerSide && attacksSquare(board, square, piece, kingSquare);
+  });
+}
+
+function findCheckedKingSquare(position) {
+  if (!position?.inCheck) {
+    return null;
+  }
+  const kingPiece = position.sideToMove === "white" ? "K" : "k";
+  const square = position.board.findIndex((piece) => piece === kingPiece);
+  return square >= 0 ? square : null;
+}
+
+function attacksSquare(board, from, piece, target) {
+  const fromFile = from % FILES;
+  const fromRank = Math.floor(from / FILES);
+  const targetFile = target % FILES;
+  const targetRank = Math.floor(target / FILES);
+  const deltaFile = targetFile - fromFile;
+  const deltaRank = targetRank - fromRank;
+  const absFile = Math.abs(deltaFile);
+  const absRank = Math.abs(deltaRank);
+  const side = pieceSide(piece);
+
+  switch (piece.toLowerCase()) {
+    case "k":
+      return (
+        (fromFile === targetFile && countBetween(board, from, target) === 0) ||
+        (absFile + absRank === 1 && isPalaceSquare(targetFile, targetRank, side))
+      );
+    case "a":
+      return absFile === 1 && absRank === 1 && isPalaceSquare(targetFile, targetRank, side);
+    case "b": {
+      if (absFile !== 2 || absRank !== 2 || !isBishopHomeRank(targetRank, side)) {
+        return false;
+      }
+      const eye = squareAt(fromFile + deltaFile / 2, fromRank + deltaRank / 2);
+      return board[eye] === null;
+    }
+    case "n": {
+      if (!((absFile === 1 && absRank === 2) || (absFile === 2 && absRank === 1))) {
+        return false;
+      }
+      const legFile = fromFile + (absFile === 2 ? Math.sign(deltaFile) : 0);
+      const legRank = fromRank + (absRank === 2 ? Math.sign(deltaRank) : 0);
+      return board[squareAt(legFile, legRank)] === null;
+    }
+    case "r":
+      return isStraightLine(from, target) && countBetween(board, from, target) === 0;
+    case "c":
+      return isStraightLine(from, target) && countBetween(board, from, target) === 1;
+    case "p":
+      return attacksWithPawn(side, fromFile, fromRank, targetFile, targetRank);
+    default:
+      return false;
+  }
+}
+
+function attacksWithPawn(side, fromFile, fromRank, targetFile, targetRank) {
+  if (side === "white") {
+    return (
+      (targetFile === fromFile && targetRank === fromRank + 1) ||
+      (fromRank >= 5 && targetRank === fromRank && Math.abs(targetFile - fromFile) === 1)
+    );
+  }
+
+  return (
+    (targetFile === fromFile && targetRank === fromRank - 1) ||
+    (fromRank <= 4 && targetRank === fromRank && Math.abs(targetFile - fromFile) === 1)
+  );
+}
+
+function isStraightLine(from, target) {
+  return from % FILES === target % FILES || Math.floor(from / FILES) === Math.floor(target / FILES);
+}
+
+function countBetween(board, from, target) {
+  if (!isStraightLine(from, target)) {
+    return -1;
+  }
+
+  const fromFile = from % FILES;
+  const fromRank = Math.floor(from / FILES);
+  const targetFile = target % FILES;
+  const targetRank = Math.floor(target / FILES);
+  const fileStep = Math.sign(targetFile - fromFile);
+  const rankStep = Math.sign(targetRank - fromRank);
+  let file = fromFile + fileStep;
+  let rank = fromRank + rankStep;
+  let pieces = 0;
+
+  while (file !== targetFile || rank !== targetRank) {
+    if (board[squareAt(file, rank)]) {
+      pieces += 1;
+    }
+    file += fileStep;
+    rank += rankStep;
+  }
+
+  return pieces;
+}
+
+function isPalaceSquare(file, rank, side) {
+  if (file < 3 || file > 5) {
+    return false;
+  }
+  return side === "white" ? rank >= 0 && rank <= 2 : rank >= 7 && rank <= 9;
+}
+
+function isBishopHomeRank(rank, side) {
+  return side === "white" ? rank <= 4 : rank >= 5;
+}
+
+function squareAt(file, rank) {
+  return rank * FILES + file;
+}
+
 function parseMove(move) {
   const match = /^([a-i])([0-9])([a-i])([0-9])$/.exec(move);
   if (!match) {
@@ -621,14 +787,20 @@ function syncBoardPieceSize(board) {
   }
 
   const targetPieceSize = width / BOARD_WIDTH_PER_PIECE;
-  const safePieceSize = (width * MAX_PIECE_GRID_FILL) / (8 + MAX_PIECE_GRID_FILL);
+  const safePieceSize =
+    (width * MAX_PIECE_GRID_FILL) /
+    (8 + BOARD_GRID_INSET_PER_PIECE * MAX_PIECE_GRID_FILL);
   const pieceSize = Math.floor(
     Math.min(safePieceSize, MAX_PIECE_SIZE, Math.max(MIN_PIECE_SIZE, targetPieceSize)),
   );
-  const height = Math.round(pieceSize + ((width - pieceSize) * 9) / 8);
+  const gridInset = pieceSize * BOARD_GRID_INSET_PER_PIECE;
+  const gridSpacing = (width - gridInset) / 8;
+  const height = Math.round(gridInset + ((width - gridInset) * 9) / 8);
+  board.style.setProperty("--piece-size", `${pieceSize}px`);
   board.style.setProperty("--board-piece-size", `${pieceSize}px`);
   board.style.setProperty("--board-piece-pad", `${Math.round(pieceSize * 0.55)}px`);
-  board.style.setProperty("--board-grid-inset", `${Math.round(pieceSize * 1.1)}px`);
+  board.style.setProperty("--board-grid-inset", `${Math.round(gridInset)}px`);
+  board.style.setProperty("--piece-hit", `${Math.floor(Math.min(pieceSize + 12, gridSpacing * 0.96))}px`);
   board.style.setProperty("--piece-border-width", `${Math.max(2.5, pieceSize * 0.035).toFixed(2)}px`);
   board.style.setProperty("--piece-font-size", `${Math.round(pieceSize * 0.56)}px`);
   board.style.setProperty("--piece-groove-width", `${Math.max(1, pieceSize * 0.018).toFixed(2)}px`);
@@ -660,7 +832,11 @@ function displayPercent(square) {
 }
 
 function pieceTone(piece) {
-  return piece === piece.toUpperCase() ? "red" : "black";
+  return pieceSide(piece) === "white" ? "red" : "black";
+}
+
+function pieceSide(piece) {
+  return piece === piece.toUpperCase() ? "white" : "black";
 }
 
 function oppositeSide(side) {
