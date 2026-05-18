@@ -23,7 +23,6 @@ pub struct Options {
     pub threads: usize,
     pub multi_pv: usize,
     pub move_overhead: Duration,
-    pub ponder: bool,
     pub eval_file: String,
 }
 
@@ -34,7 +33,6 @@ impl Default for Options {
             threads: 1,
             multi_pv: 1,
             move_overhead: Duration::from_millis(150),
-            ponder: false,
             eval_file: String::new(),
         }
     }
@@ -68,13 +66,6 @@ impl Options {
                 default_value: Some(default.multi_pv.to_string()),
                 min: Some(1),
                 max: Some(16),
-            },
-            OptionDefinition {
-                name: "Ponder",
-                kind: OptionKind::Check,
-                default_value: Some(default.ponder.to_string()),
-                min: None,
-                max: None,
             },
             OptionDefinition {
                 name: "Move Overhead",

@@ -35,6 +35,14 @@ fn ucci_handshake_lists_expected_options() {
 }
 
 #[test]
+fn bad_position_command_does_not_exit_protocol() {
+    let output = run_protocol("position fen bad\nisready\nquit\n");
+
+    assert!(output.contains("info string position failed:"));
+    assert!(output.contains("readyok"));
+}
+
+#[test]
 fn perft_matches_startpos_baseline() {
     let output = run_protocol("position startpos\nperft 2\nquit\n");
     assert!(output.contains("info string perft depth 2 nodes 1920"));

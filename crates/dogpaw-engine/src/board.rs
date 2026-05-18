@@ -403,15 +403,24 @@ impl Position {
             _ => return Err(MoveError::InvalidFen(fen.to_string())),
         };
 
-        let halfmove_clock = tokens
-            .get(4)
-            .and_then(|value| value.parse::<u16>().ok())
-            .unwrap_or(0);
-        let fullmove_number = tokens
-            .get(5)
-            .and_then(|value| value.parse::<u16>().ok())
-            .unwrap_or(1)
-            .max(1);
+        let halfmove_clock = match tokens.get(4) {
+            Some(value) => value
+                .parse::<u16>()
+                .map_err(|_| MoveError::InvalidFen(fen.to_string()))?,
+            None => 0,
+        };
+        let fullmove_number = match tokens.get(5) {
+            Some(value) => {
+                let parsed = value
+                    .parse::<u16>()
+                    .map_err(|_| MoveError::InvalidFen(fen.to_string()))?;
+                if parsed == 0 {
+                    return Err(MoveError::InvalidFen(fen.to_string()));
+                }
+                parsed
+            }
+            None => 1,
+        };
 
         let mut position = Self {
             board,
@@ -614,6 +623,13 @@ impl Position {
     }
 
     pub fn do_move(&mut self, mv: Move) -> Result<(), MoveError> {
+        if !self.is_legal(mv) {
+            return Err(MoveError::IllegalMove(mv.uci()));
+        }
+        self.do_move_internal(mv, None)
+    }
+
+    pub(crate) fn do_move_unchecked(&mut self, mv: Move) -> Result<(), MoveError> {
         self.do_move_internal(mv, None)
     }
 
@@ -2044,9 +2060,30 @@ mod tests {
     }
 
     #[test]
+    fn fen_rejects_invalid_move_counters() {
+        assert!(Position::from_fen("4k4/9/9/9/9/9/9/9/9/4K4 w - - x 1").is_err());
+        assert!(Position::from_fen("4k4/9/9/9/9/9/9/9/9/4K4 w - - 0 0").is_err());
+    }
+
+    #[test]
     fn start_position_has_legal_moves() {
         let position = Position::default();
         assert!(!position.legal_moves().is_empty());
+    }
+
+    #[test]
+    fn public_do_move_rejects_pseudo_illegal_move() {
+        let mut position = Position::default();
+        let illegal = Move::new(
+            Square::from_coord_text("a0").unwrap(),
+            Square::from_coord_text("b1").unwrap(),
+        );
+
+        assert!(matches!(
+            position.do_move(illegal),
+            Err(MoveError::IllegalMove(_))
+        ));
+        assert_eq!(position.to_fen(), STARTPOS_FEN);
     }
 
     #[test]

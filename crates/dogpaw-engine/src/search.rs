@@ -30,6 +30,7 @@ const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
 const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
+const ENABLE_SINGULAR_EXTENSION: bool = false;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
@@ -987,12 +988,6 @@ impl Searcher {
                     .map_err(|err| err.to_string())?;
                 self.options.multi_pv = multi_pv.clamp(1, 16);
             }
-            "ponder" => {
-                self.options.ponder = value
-                    .trim()
-                    .parse::<bool>()
-                    .map_err(|err| err.to_string())?;
-            }
             "move overhead" => {
                 let ms = value.trim().parse::<u64>().map_err(|err| err.to_string())?;
                 self.options.move_overhead = Duration::from_millis(ms.min(5_000));
@@ -1128,10 +1123,15 @@ impl Searcher {
             .collect::<Vec<_>>();
 
         if root_lines.is_empty() {
+            let score = match position.game_result() {
+                RepetitionResult::Win => MATE,
+                RepetitionResult::Lose => -MATE,
+                RepetitionResult::Draw | RepetitionResult::None => 0,
+            };
             return SearchReport {
                 best_move: Move::NONE,
                 ponder_move: Move::NONE,
-                score: 0,
+                score,
                 depth: 0,
                 seldepth: 0,
                 nodes: 0,
@@ -1610,7 +1610,7 @@ impl Searcher {
                 break;
             }
             let mv = root_line.mv;
-            root.do_move(mv).expect("root move must be legal");
+            root.do_move_unchecked(mv).expect("root move must be legal");
             context.propagate_move(&mut root, mv);
             let mut child_pv = Vec::new();
             let score = if index == 0 {
@@ -1750,7 +1750,7 @@ impl Searcher {
                         }
                         let mv = root_line.mv;
                         let mut root = position.clone();
-                        root.do_move(mv).expect("root move must be legal");
+                        root.do_move_unchecked(mv).expect("root move must be legal");
                         context.propagate_move(&mut root, mv);
                         let mut child_pv = Vec::new();
                         let current_alpha = shared_alpha.load(AtomicOrdering::Relaxed);
@@ -2212,24 +2212,29 @@ fn negamax(
             }
         }
 
-        position
-            .do_move_with_check_hint(mv, gives_check)
-            .expect("legal move");
-        context.propagate_move(position, mv);
-        let mut child_pv = Vec::new();
         let extension = if mv == tt_move
+            && ENABLE_SINGULAR_EXTENSION
             && !root_node
             && !in_check
             && !pv_node
             && matches!(tt_bound, Bound::Lower | Bound::Exact)
             && tt_depth + 2 >= depth as i16
             && tt_score.abs() < MATE_SCORE
-            && singular_extension(position, context, tt_move, tt_score, depth, ply, prev_move)
+            && singular_extension(position, context, tt_move, tt_score, depth, ply)
         {
             1
         } else {
             0
         };
+        if context.should_stop() {
+            break;
+        }
+
+        position
+            .do_move_with_check_hint(mv, gives_check)
+            .expect("legal move");
+        context.propagate_move(position, mv);
+        let mut child_pv = Vec::new();
         let score = if searched_index == 0 {
             -negamax(
                 position,
@@ -2463,7 +2468,7 @@ fn qsearch(
             if context.should_stop() {
                 break;
             }
-            position.do_move(mv).expect("legal evasion");
+            position.do_move_unchecked(mv).expect("legal evasion");
             context.propagate_move(position, mv);
             let mut child_pv = Vec::new();
             let score = -qsearch(
@@ -2542,7 +2547,7 @@ fn qsearch(
             if !position.see_sign_legal_capture(mv, 0) {
                 continue;
             }
-            position.do_move(mv).expect("legal capture");
+            position.do_move_unchecked(mv).expect("legal capture");
             context.propagate_move(position, mv);
             let mut child_pv = Vec::new();
             let score = -qsearch(
@@ -2583,7 +2588,7 @@ fn qsearch(
         if !position.see_sign_legal_capture(mv, 0) {
             continue;
         }
-        position.do_move(mv).expect("legal capture");
+        position.do_move_unchecked(mv).expect("legal capture");
         context.propagate_move(position, mv);
         let mut child_pv = Vec::new();
         let score = -qsearch(
@@ -3038,7 +3043,6 @@ fn singular_extension(
     tt_score: i32,
     depth: i32,
     ply: u8,
-    _prev_move: Option<Move>,
 ) -> bool {
     if tt_move.is_none() || depth < 7 {
         return false;
@@ -3052,7 +3056,7 @@ fn singular_extension(
             continue;
         }
 
-        position.do_move(mv).expect("legal move");
+        position.do_move_unchecked(mv).expect("legal move");
         context.propagate_move(position, mv);
         let mut child_pv = Vec::new();
         let score = -negamax(
@@ -3206,6 +3210,25 @@ mod tests {
         assert!(!report.best_move.is_none());
         assert_eq!(report.depth, 2);
         assert_eq!(report.pv.first().copied(), Some(report.best_move));
+    }
+
+    #[test]
+    fn search_reports_loss_when_root_has_no_moves() {
+        let searcher = Searcher::new().unwrap();
+        let position = Position::from_fen("4k4/9/9/9/9/9/9/9/9/3RKR3 b - - 0 1").unwrap();
+
+        assert!(position.legal_moves().is_empty());
+        let report = searcher.search(
+            &position,
+            SearchLimits {
+                depth: Some(1),
+                ..SearchLimits::default()
+            },
+            None,
+        );
+
+        assert!(report.best_move.is_none());
+        assert_eq!(report.score, -MATE);
     }
 
     #[test]

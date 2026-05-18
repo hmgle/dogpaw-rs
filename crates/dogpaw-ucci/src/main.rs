@@ -66,15 +66,28 @@ impl Protocol {
             "quit" | "exit" => return Ok(true),
             "ucci" => self.ucci(),
             "isready" => send_line!("readyok"),
-            "setoption" => self.setoption(&tokens[1..])?,
-            "position" => self.position_cmd(&tokens[1..])?,
-            "banmoves" => self.banmoves(&tokens[1..])?,
-            "go" => self.go(&tokens[1..])?,
-            "stop" => self.stop_active_search(),
-            "ponderhit" => {
-                send_line!("info string ponderhit is not implemented; stopping ponder search");
-                self.stop_active_search();
+            "setoption" => {
+                if let Err(err) = self.setoption(&tokens[1..]) {
+                    send_line!("info string setoption failed: {err}");
+                }
             }
+            "position" => {
+                if let Err(err) = self.position_cmd(&tokens[1..]) {
+                    send_line!("info string position failed: {err}");
+                }
+            }
+            "banmoves" => {
+                if let Err(err) = self.banmoves(&tokens[1..]) {
+                    send_line!("info string banmoves failed: {err}");
+                }
+            }
+            "go" => {
+                if let Err(err) = self.go(&tokens[1..]) {
+                    send_line!("info string go failed: {err}");
+                }
+            }
+            "stop" => self.stop_active_search(),
+            "ponderhit" => send_line!("info string ponder is not supported"),
             "perft" => self.perft(&tokens[1..])?,
             "eval" => self.eval()?,
             other => send_line!("info string unknown command {other}"),
@@ -302,6 +315,22 @@ fn parse_go_args(args: &[&str], side: Color, banned_moves: Vec<Move>) -> Result<
                 limits.black_inc = Some(Duration::from_millis(args[index + 1].parse()?));
                 index += 2;
             }
+            "time" if index + 1 < args.len() => {
+                let time = Some(Duration::from_millis(args[index + 1].parse()?));
+                match side {
+                    Color::White => limits.white_time = time,
+                    Color::Black => limits.black_time = time,
+                }
+                index += 2;
+            }
+            "increment" | "inc" if index + 1 < args.len() => {
+                let increment = Some(Duration::from_millis(args[index + 1].parse()?));
+                match side {
+                    Color::White => limits.white_inc = increment,
+                    Color::Black => limits.black_inc = increment,
+                }
+                index += 2;
+            }
             "movestogo" if index + 1 < args.len() => {
                 limits.moves_to_go = Some(args[index + 1].parse()?);
                 index += 2;
@@ -311,7 +340,6 @@ fn parse_go_args(args: &[&str], side: Color, banned_moves: Vec<Move>) -> Result<
                 index += 1;
             }
             "ponder" => {
-                limits.ponder = true;
                 index += 1;
             }
             _ => {
@@ -407,6 +435,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_go_args_understands_ucci_clock_controls() {
+        let limits = parse_go_args(
+            &["time", "120000", "increment", "1000"],
+            Color::Black,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(limits.black_time, Some(Duration::from_secs(120)));
+        assert_eq!(limits.black_inc, Some(Duration::from_secs(1)));
+        assert_eq!(limits.depth, None);
+    }
+
+    #[test]
     fn parse_go_args_understands_infinite_and_nodes() {
         let limits = parse_go_args(
             &["infinite", "ponder", "nodes", "50000"],
@@ -416,7 +458,7 @@ mod tests {
         .unwrap();
 
         assert!(limits.infinite);
-        assert!(limits.ponder);
+        assert!(!limits.ponder);
         assert_eq!(limits.nodes, Some(50_000));
         assert_eq!(limits.depth, None);
     }
