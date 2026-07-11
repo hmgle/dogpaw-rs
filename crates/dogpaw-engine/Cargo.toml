@@ -10,6 +10,7 @@ repository.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::attacks;
 use crate::nnue::NnueAccumulatorState;
@@ -7,6 +8,7 @@ pub const FILES: i8 = 9;
 pub const RANKS: i8 = 10;
 pub const BOARD_LEN: usize = 90;
 type PieceBitboard = u128;
+pub(crate) type MoveList = SmallVec<[Move; 128]>;
 pub const STARTPOS_FEN: &str =
     "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
 
@@ -297,7 +299,6 @@ struct Undo {
     prev_plies_from_null: u16,
     prev_piece_counts: [[u8; 7]; 2],
     prev_king_sq: [Square; 2],
-    prev_nnue_state: NnueAccumulatorState,
     gave_check: bool,
 }
 
@@ -331,7 +332,7 @@ pub struct Position {
     undo_stack: Vec<Undo>,
     null_move_stack: Vec<NullUndo>,
     history: Vec<HistoryEntry>,
-    nnue_state: NnueAccumulatorState,
+    nnue_states: Vec<NnueAccumulatorState>,
 }
 
 impl Default for Position {
@@ -438,7 +439,7 @@ impl Position {
             undo_stack: Vec::new(),
             null_move_stack: Vec::new(),
             history: Vec::new(),
-            nnue_state: NnueAccumulatorState::default(),
+            nnue_states: vec![NnueAccumulatorState::default()],
         };
         position.key = position.compute_key();
         position.history.push(HistoryEntry { key: position.key });
@@ -519,19 +520,19 @@ impl Position {
     }
 
     pub(crate) fn nnue_state(&self) -> &NnueAccumulatorState {
-        &self.nnue_state
+        self.nnue_states.last().expect("NNUE state stack")
     }
 
     pub(crate) fn replace_nnue_state(&mut self, state: NnueAccumulatorState) {
-        self.nnue_state = state;
+        *self.nnue_states.last_mut().expect("NNUE state stack") = state;
     }
 
     pub(crate) fn last_undo_snapshot(
         &self,
     ) -> Option<(Piece, Option<Piece>, &NnueAccumulatorState)> {
-        self.undo_stack
-            .last()
-            .map(|undo| (undo.moved, undo.captured, &undo.prev_nnue_state))
+        let undo = self.undo_stack.last()?;
+        let parent_index = self.nnue_states.len().checked_sub(2)?;
+        Some((undo.moved, undo.captured, &self.nnue_states[parent_index]))
     }
 
     pub fn last_move(&self) -> Option<Move> {
@@ -609,12 +610,12 @@ impl Position {
 
     pub fn legal_moves(&self) -> Vec<Move> {
         let mut clone = self.clone();
-        clone.generate_legal_moves_mut(false)
+        clone.generate_legal_moves_mut(false).into_vec()
     }
 
     pub fn legal_captures(&self) -> Vec<Move> {
         let mut clone = self.clone();
-        clone.generate_legal_moves_mut(true)
+        clone.generate_legal_moves_mut(true).into_vec()
     }
 
     pub fn has_legal_moves(&self) -> bool {
@@ -673,7 +674,6 @@ impl Position {
             prev_plies_from_null: self.plies_from_null,
             prev_piece_counts: self.piece_counts,
             prev_king_sq: self.king_sq,
-            prev_nnue_state: self.nnue_state.clone(),
             gave_check: false,
         };
 
@@ -722,10 +722,10 @@ impl Position {
         self.key ^= zobrist_side();
 
         self.side_to_move = self.side_to_move.opposite();
-        self.nnue_state = NnueAccumulatorState {
-            network_id: self.nnue_state.network_id,
+        self.nnue_states.push(NnueAccumulatorState {
+            network_id: self.nnue_state().network_id,
             ..NnueAccumulatorState::default()
-        };
+        });
         self.undo_stack.push(Undo { gave_check, ..undo });
         self.history.push(HistoryEntry { key: self.key });
         Ok(())
@@ -755,7 +755,8 @@ impl Position {
         self.plies_from_null = undo.prev_plies_from_null;
         self.piece_counts = undo.prev_piece_counts;
         self.king_sq = undo.prev_king_sq;
-        self.nnue_state = undo.prev_nnue_state;
+        debug_assert!(self.nnue_states.len() > 1);
+        self.nnue_states.pop();
         Some(undo.mv)
     }
 
@@ -981,6 +982,7 @@ impl Position {
         self.is_square_attacked_after_move_by_bitboards(target, moved.color, mv, moved)
     }
 
+    #[cfg(test)]
     pub(crate) fn least_attacker_value(&self, target: Square, by: Color) -> i32 {
         self.least_attacker_value_from_bitboards(
             target,
@@ -991,6 +993,7 @@ impl Position {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn least_attacker_value_after_move(
         &self,
         target: Square,
@@ -1045,6 +1048,7 @@ impl Position {
         bitboard
     }
 
+    #[cfg(test)]
     fn least_attacker_value_from_bitboards<F>(
         &self,
         target: Square,
@@ -1348,7 +1352,7 @@ impl Position {
         self.legal_move_for_color(attacker, mv)
     }
 
-    fn generate_pseudo_moves(&self, captures_only: bool, out: &mut Vec<Move>) {
+    fn generate_pseudo_moves(&self, captures_only: bool, out: &mut MoveList) {
         out.clear();
         let occupied = self.occupied();
         for index in 0..BOARD_LEN {
@@ -1373,10 +1377,10 @@ impl Position {
         }
     }
 
-    pub(crate) fn generate_legal_moves_mut(&mut self, captures_only: bool) -> Vec<Move> {
-        let mut pseudo = Vec::with_capacity(if captures_only { 64 } else { 128 });
+    pub(crate) fn generate_legal_moves_mut(&mut self, captures_only: bool) -> MoveList {
+        let mut pseudo = MoveList::new();
         self.generate_pseudo_moves(captures_only, &mut pseudo);
-        let mut legal = Vec::with_capacity(pseudo.len());
+        let mut legal = MoveList::new();
         for mv in pseudo {
             if self.is_legal(mv) {
                 legal.push(mv);
@@ -1385,10 +1389,10 @@ impl Position {
         legal
     }
 
-    pub(crate) fn generate_legal_quiet_checks_mut(&mut self) -> Vec<Move> {
-        let mut pseudo = Vec::with_capacity(64);
+    pub(crate) fn generate_legal_quiet_checks_mut(&mut self) -> MoveList {
+        let mut pseudo = MoveList::new();
         self.generate_pseudo_moves(false, &mut pseudo);
-        let mut checks = Vec::with_capacity(16);
+        let mut checks = MoveList::new();
         for mv in pseudo {
             if self.piece_at(mv.to()).is_some() || !self.gives_check(mv) {
                 continue;
@@ -1400,10 +1404,10 @@ impl Position {
         checks
     }
 
-    pub(crate) fn generate_legal_quiets_mut(&mut self) -> Vec<Move> {
-        let mut pseudo = Vec::with_capacity(128);
+    pub(crate) fn generate_legal_quiets_mut(&mut self) -> MoveList {
+        let mut pseudo = MoveList::new();
         self.generate_pseudo_moves(false, &mut pseudo);
-        let mut quiets = Vec::with_capacity(pseudo.len());
+        let mut quiets = MoveList::new();
         for mv in pseudo {
             if self.piece_at(mv.to()).is_some() {
                 continue;
@@ -1446,7 +1450,7 @@ impl Position {
         !self.is_king_attacked_after_own_move(king_square, moved.color.opposite(), mv)
     }
 
-    fn push_move(&self, from: Square, to: Square, captures_only: bool, out: &mut Vec<Move>) {
+    fn push_move(&self, from: Square, to: Square, captures_only: bool, out: &mut MoveList) {
         match self.board[to.index()] {
             Some(piece) if piece.color == self.side_to_move => {}
             Some(_) => out.push(Move::new(from, to)),
@@ -1455,7 +1459,7 @@ impl Position {
         }
     }
 
-    fn push_magic_move(&self, from: Square, to: Square, captures_only: bool, out: &mut Vec<Move>) {
+    fn push_magic_move(&self, from: Square, to: Square, captures_only: bool, out: &mut MoveList) {
         self.push_move(from, to, captures_only, out);
     }
 
@@ -1472,7 +1476,7 @@ impl Position {
         from: Square,
         occupied: attacks::Bitboard,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         let mut attacks = attacks::rook_attacks(from, occupied);
         while let Some(to) = attacks.pop_lsb() {
@@ -1485,7 +1489,7 @@ impl Position {
         from: Square,
         occupied: attacks::Bitboard,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         if !captures_only {
             let mut quiets = attacks::rook_attacks(from, occupied) & !occupied;
@@ -1506,7 +1510,7 @@ impl Position {
         from: Square,
         occupied: attacks::Bitboard,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         let mut attacks = attacks::knight_attacks(from, occupied);
         while let Some(to) = attacks.pop_lsb() {
@@ -1520,7 +1524,7 @@ impl Position {
         piece: Piece,
         occupied: attacks::Bitboard,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         let mut attacks = attacks::bishop_attacks(from, occupied);
         while let Some(to) = attacks.pop_lsb() {
@@ -1534,7 +1538,7 @@ impl Position {
         from: Square,
         piece: Piece,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         for (df, dr) in DIAGONAL_STEPS {
             let Some(to) = from.offset(df, dr) else {
@@ -1552,7 +1556,7 @@ impl Position {
         from: Square,
         piece: Piece,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         for (df, dr) in LINE_DIRS {
             let Some(to) = from.offset(df, dr) else {
@@ -1575,7 +1579,7 @@ impl Position {
         from: Square,
         piece: Piece,
         captures_only: bool,
-        out: &mut Vec<Move>,
+        out: &mut MoveList,
     ) {
         if let Some(to) = from.offset(0, piece.color.forward()) {
             self.push_move(from, to, captures_only, out);
@@ -2283,7 +2287,7 @@ mod tests {
     }
 
     fn assert_least_attackers_after_move_match_reference(position: &Position) {
-        let mut pseudo = Vec::new();
+        let mut pseudo = MoveList::new();
         position.generate_pseudo_moves(false, &mut pseudo);
         for mv in pseudo {
             let Some(moved) = position.piece_at(mv.from()) else {
@@ -2310,7 +2314,7 @@ mod tests {
         }
     }
 
-    fn sorted_raw_moves(moves: Vec<Move>) -> Vec<u16> {
+    fn sorted_raw_moves(moves: impl IntoIterator<Item = Move>) -> Vec<u16> {
         let mut moves = moves.into_iter().map(Move::raw).collect::<Vec<_>>();
         moves.sort_unstable();
         moves
@@ -2318,7 +2322,7 @@ mod tests {
 
     fn reference_legal_moves(position: &Position, captures_only: bool) -> Vec<Move> {
         let mut trial = position.clone();
-        let mut pseudo = Vec::new();
+        let mut pseudo = MoveList::new();
         trial.generate_pseudo_moves(captures_only, &mut pseudo);
         let mover = trial.side_to_move;
         let mut legal = Vec::new();
@@ -2347,7 +2351,7 @@ mod tests {
     }
 
     fn assert_fast_own_king_attack_matches_reference(position: &Position) {
-        let mut pseudo = Vec::new();
+        let mut pseudo = MoveList::new();
         position.generate_pseudo_moves(false, &mut pseudo);
         for mv in pseudo {
             let Some(moved) = position.piece_at(mv.from()) else {
