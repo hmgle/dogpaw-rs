@@ -2913,8 +2913,13 @@ fn order_qsearch_captures(
             return -score;
         };
         let moved = position.piece_at(mv.from()).expect("capture piece");
+        let see_score = capture_order_see_score(position, moved, *mv, captured.kind);
         score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
+            + see_score * 4
             + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
+        if see_score < 0 {
+            score += see_score * 8;
+        }
         -score
     });
 }
@@ -2929,7 +2934,7 @@ fn capture_order_see_score(
     if material_delta >= 0 {
         material_delta
     } else {
-        position.see(mv)
+        position.see_legal_capture(mv)
     }
 }
 
