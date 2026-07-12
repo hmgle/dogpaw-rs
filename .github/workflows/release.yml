@@ -155,7 +155,7 @@ jobs:
             target/x86_64-apple-darwin/release/dogpaw-ucci \
             target/aarch64-apple-darwin/release/dogpaw-ucci \
             -output "$package_dir/dogpaw-ucci"
-          lipo -verify_arch x86_64 arm64 "$package_dir/dogpaw-ucci"
+          lipo "$package_dir/dogpaw-ucci" -verify_arch x86_64 arm64
           cp assets/xiangqi-c07e94a5c7cb.nnue README.md LICENSE NOTICE CHANGELOG.md "$package_dir/"
           tar -C dist -czf "dist/${RELEASE_NAME}.tar.gz" "$RELEASE_NAME"
 

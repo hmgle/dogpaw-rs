@@ -11,10 +11,24 @@ NNUE_URL="${NNUE_URL:-https://raw.githubusercontent.com/fairy-stockfish/Fairy-St
 DEST="${ASSET_DIR}/${NNUE_FILE}"
 TMP="${DEST}.tmp"
 
+sha256_file() {
+  local path=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${path}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${path}" | awk '{print $1}'
+  elif command -v certutil >/dev/null 2>&1; then
+    certutil -hashfile "${path}" SHA256 | awk 'NR == 2 { gsub(/[[:space:]]/, ""); print tolower($0) }'
+  else
+    printf 'error: no SHA-256 utility found\n' >&2
+    return 1
+  fi
+}
+
 mkdir -p "${ASSET_DIR}"
 
 if [[ -f "${DEST}" ]]; then
-  actual=$(shasum -a 256 "${DEST}" | awk '{print $1}')
+  actual=$(sha256_file "${DEST}")
   if [[ "${actual}" == "${NNUE_SHA256}" ]]; then
     printf 'NNUE already present: %s\n' "${DEST}"
     exit 0
@@ -25,7 +39,7 @@ fi
 printf 'downloading NNUE from %s\n' "${NNUE_URL}"
 curl --fail --location --retry 3 --retry-delay 2 --output "${TMP}" "${NNUE_URL}"
 
-actual=$(shasum -a 256 "${TMP}" | awk '{print $1}')
+actual=$(sha256_file "${TMP}")
 if [[ "${actual}" != "${NNUE_SHA256}" ]]; then
   rm -f "${TMP}"
   printf 'error: NNUE checksum mismatch\nexpected: %s\nactual:   %s\n' \
