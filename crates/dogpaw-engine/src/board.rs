@@ -982,7 +982,6 @@ impl Position {
         self.is_square_attacked_after_move_by_bitboards(target, moved.color, mv, moved)
     }
 
-    #[cfg(test)]
     pub(crate) fn least_attacker_value(&self, target: Square, by: Color) -> i32 {
         self.least_attacker_value_from_bitboards(
             target,
@@ -993,7 +992,6 @@ impl Position {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn least_attacker_value_after_move(
         &self,
         target: Square,
@@ -1048,7 +1046,6 @@ impl Position {
         bitboard
     }
 
-    #[cfg(test)]
     fn least_attacker_value_from_bitboards<F>(
         &self,
         target: Square,

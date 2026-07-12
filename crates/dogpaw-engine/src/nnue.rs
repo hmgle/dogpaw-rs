@@ -754,4 +754,43 @@ mod tests {
         assert_eq!(propagated_trace.positional, refreshed_trace.positional);
         assert_eq!(propagated_trace.raw, refreshed_trace.raw);
     }
+
+    #[test]
+    fn propagated_accumulator_matches_full_refresh_with_move_history() {
+        let network = NnueNetwork::default_network().unwrap();
+        let mut position = Position::default();
+        position
+            .apply_uci_moves(
+                "h2e2 h9g7 h0g2 i9h9 b2d2 b9c7 b0c2 a9b9 a0b0 b7b3 c3c4 g6g5 \
+                 c2d4 b9b4 d4c2 b4b5 c2d4 b5b4 i0h0 h7h3 f0e1 g9e7 d4c6 b4c4 \
+                 c6e7 c9e7 b0b3 g5g4 g2i1 h3h5 c0a2 g4g3 e3e4 g7f5"
+                    .split_whitespace(),
+            )
+            .unwrap();
+
+        for move_text in ["b3g3", "f5g3", "a2c4"] {
+            network.evaluate(&mut position).unwrap();
+            let mv = position.parse_uci_move(move_text).unwrap();
+            position.do_move(mv).unwrap();
+            let (moved, captured, parent_state) = position.last_undo_snapshot().unwrap();
+            let child_state = network.propagate_from_parent(
+                &position,
+                parent_state,
+                moved,
+                mv.from(),
+                mv.to(),
+                captured,
+            );
+            position.replace_nnue_state(child_state);
+
+            let (_, propagated_trace) = network.evaluate(&mut position).unwrap();
+            let mut refreshed = Position::from_fen(&position.to_fen()).unwrap();
+            let (_, refreshed_trace) = network.evaluate(&mut refreshed).unwrap();
+
+            assert_eq!(
+                propagated_trace.raw, refreshed_trace.raw,
+                "incremental NNUE mismatch after {move_text}"
+            );
+        }
+    }
 }

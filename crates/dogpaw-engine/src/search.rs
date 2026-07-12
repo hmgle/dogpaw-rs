@@ -2822,6 +2822,20 @@ fn order_moves(
                 + heuristics.continuation_score(prev2_piece, prev2_to, moved, *mv)
                 + heuristics.low_ply_score(ply, *mv) * 2
                 + heuristics.pawn_history_score(pawn_key, moved, *mv) * 2;
+            // Keep tactical safety independent of learned history: otherwise LMR can give a
+            // hanging high-value move an artificially shallow search and promote it into the TT.
+            let mover_value = piece_value(moved.kind);
+            let from_least = position.least_attacker_value(mv.from(), side.opposite());
+            let to_least = position.least_attacker_value_after_move(mv.to(), side.opposite(), *mv);
+            if to_least != 0 && to_least < mover_value {
+                score -= 96;
+            }
+            if from_least != 0
+                && from_least < mover_value
+                && (to_least == 0 || to_least >= mover_value)
+            {
+                score += 128;
+            }
         }
         -score
     });
@@ -2880,6 +2894,23 @@ fn main_move_entry(
             + heuristics.low_ply_score(order_context.ply, mv) * 2
             + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
         order_score += quiet_score;
+
+        // This is also used by the staged main picker, not only the fallback sorter above.
+        let mover_value = piece_value(piece.kind);
+        let from_least =
+            position.least_attacker_value(mv.from(), order_context.side_to_move.opposite());
+        let to_least = position.least_attacker_value_after_move(
+            mv.to(),
+            order_context.side_to_move.opposite(),
+            mv,
+        );
+        if to_least != 0 && to_least < mover_value {
+            order_score -= 96;
+        }
+        if from_least != 0 && from_least < mover_value && (to_least == 0 || to_least >= mover_value)
+        {
+            order_score += 128;
+        }
     }
 
     MoveEntry {
@@ -3346,6 +3377,32 @@ mod tests {
         );
 
         assert_ne!(report.best_move, loop_move);
+    }
+
+    #[test]
+    fn hanging_rook_regression_avoids_b3g3() {
+        let searcher = Searcher::new().unwrap();
+        let mut position = Position::default();
+        position
+            .apply_uci_moves(
+                "h2e2 h9g7 h0g2 i9h9 b2d2 b9c7 b0c2 a9b9 a0b0 b7b3 c3c4 g6g5 \
+                 c2d4 b9b4 d4c2 b4b5 c2d4 b5b4 i0h0 h7h3 f0e1 g9e7 d4c6 b4c4 \
+                 c6e7 c9e7 b0b3 g5g4 g2i1 h3h5 c0a2 g4g3 e3e4 g7f5"
+                    .split_whitespace(),
+            )
+            .unwrap();
+        let hanging_rook = position.parse_uci_move("b3g3").unwrap();
+
+        let report = searcher.search(
+            &position,
+            SearchLimits {
+                depth: Some(13),
+                ..SearchLimits::default()
+            },
+            None,
+        );
+
+        assert_ne!(report.best_move, hanging_rook);
     }
 
     #[test]
