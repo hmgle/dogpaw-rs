@@ -1,0 +1,196 @@
+name: Build release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-musl
+            executable: dogpaw-ucci
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            executable: dogpaw-ucci.exe
+            archive: zip
+    env:
+      RELEASE_NAME: dogpaw-rs-${{ github.ref_name }}-${{ matrix.platform }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Verify tag version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          workspace_version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [[ "$tag_version" != "$workspace_version" ]]; then
+            echo "tag version $tag_version does not match workspace version $workspace_version" >&2
+            exit 1
+          fi
+
+      - name: Download NNUE
+        shell: bash
+        run: bash tools/download_nnue.sh
+
+      - name: Build engine
+        shell: bash
+        run: cargo build --locked --release -p dogpaw-ucci --target "${{ matrix.target }}"
+
+      - name: Smoke test engine
+        shell: bash
+        run: |
+          output=$(printf 'ucci\nisready\nquit\n' | "target/${{ matrix.target }}/release/${{ matrix.executable }}")
+          grep -q '^ucciok$' <<< "$output"
+          grep -q '^readyok$' <<< "$output"
+
+      - name: Stage package
+        shell: bash
+        run: |
+          package_dir="dist/${RELEASE_NAME}"
+          mkdir -p "$package_dir"
+          cp "target/${{ matrix.target }}/release/${{ matrix.executable }}" "$package_dir/"
+          cp assets/xiangqi-c07e94a5c7cb.nnue README.md LICENSE NOTICE CHANGELOG.md "$package_dir/"
+
+      - name: Create tar archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: tar -C dist -czf "dist/${RELEASE_NAME}.tar.gz" "$RELEASE_NAME"
+
+      - name: Create zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/$env:RELEASE_NAME" -DestinationPath "dist/$env:RELEASE_NAME.zip"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/${{ env.RELEASE_NAME }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  macos:
+    name: Build macos-universal
+    runs-on: macos-latest
+    env:
+      RELEASE_NAME: dogpaw-rs-${{ github.ref_name }}-macos-universal
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-universal-${{ hashFiles('Cargo.lock') }}
+
+      - name: Verify tag version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          workspace_version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          if [[ "$tag_version" != "$workspace_version" ]]; then
+            echo "tag version $tag_version does not match workspace version $workspace_version" >&2
+            exit 1
+          fi
+
+      - name: Download NNUE
+        run: bash tools/download_nnue.sh
+
+      - name: Build both architectures
+        run: |
+          cargo build --locked --release -p dogpaw-ucci --target x86_64-apple-darwin
+          cargo build --locked --release -p dogpaw-ucci --target aarch64-apple-darwin
+
+      - name: Create universal package
+        run: |
+          package_dir="dist/${RELEASE_NAME}"
+          mkdir -p "$package_dir"
+          lipo -create \
+            target/x86_64-apple-darwin/release/dogpaw-ucci \
+            target/aarch64-apple-darwin/release/dogpaw-ucci \
+            -output "$package_dir/dogpaw-ucci"
+          lipo -verify_arch x86_64 arm64 "$package_dir/dogpaw-ucci"
+          cp assets/xiangqi-c07e94a5c7cb.nnue README.md LICENSE NOTICE CHANGELOG.md "$package_dir/"
+          tar -C dist -czf "dist/${RELEASE_NAME}.tar.gz" "$RELEASE_NAME"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-universal
+          path: dist/${{ env.RELEASE_NAME }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [native, macos]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum dogpaw-rs-* > SHA256SUMS
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "dogpaw-rs $GITHUB_REF_NAME" \
+            --generate-notes

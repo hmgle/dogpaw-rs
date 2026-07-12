@@ -72,6 +72,15 @@ This writes `assets/xiangqi-c07e94a5c7cb.nnue`, which is ignored by git. Native
 builds load the default network from `DOGPAW_NNUE`, `assets/`, or the current
 working directory.
 
+## Releases
+
+Pushing a semantic-version tag such as `v0.1.0` automatically builds a GitHub
+Release with ready-to-run packages for Linux x86_64, Windows x86_64, and
+universal macOS (Intel and Apple Silicon). The packages include the verified
+NNUE network and a `SHA256SUMS` file is published alongside them.
+
+See `docs/RELEASING.md` for the release checklist and tagging process.
+
 ## GitHub Pages
 
 The repository includes a Pages workflow at `.github/workflows/pages.yml`. It
