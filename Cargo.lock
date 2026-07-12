@@ -34,6 +34,7 @@ dependencies = [
  "js-sys",
  "parking_lot",
  "serde",
+ "smallvec",
  "thiserror",
 ]
 

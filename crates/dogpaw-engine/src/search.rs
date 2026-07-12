@@ -8,12 +8,14 @@ use std::thread;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use crate::board::{
-    BOARD_LEN, Color, EvalDetails, Move, Piece, PieceKind, Position, RepetitionResult, Square,
+    BOARD_LEN, Color, EvalDetails, Move, MoveList, Piece, PieceKind, Position, RepetitionResult,
+    Square,
 };
 use crate::nnue::{DEFAULT_NNUE_FILE_NAME, NnueError, NnueNetwork, NnueStatus, NnueTrace};
 use crate::options::Options;
@@ -36,6 +38,7 @@ const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
+type PvLine = SmallVec<[Move; 128]>;
 
 pub type Reporter = Arc<dyn Fn(SearchReport) + Send + Sync + 'static>;
 
@@ -128,22 +131,84 @@ struct TTEntry {
     has_eval: bool,
 }
 
-#[derive(Debug, Clone)]
-struct TTCluster {
-    entries: [TTEntry; TT_CLUSTER_SIZE],
+#[derive(Debug)]
+struct AtomicTTEntry {
+    sequence: AtomicU64,
+    key: AtomicU64,
+    score_eval: AtomicU64,
+    metadata: AtomicU64,
 }
 
-#[derive(Debug)]
-struct TTShard {
-    clusters: Mutex<Vec<TTCluster>>,
+impl Default for AtomicTTEntry {
+    fn default() -> Self {
+        Self {
+            sequence: AtomicU64::new(0),
+            key: AtomicU64::new(0),
+            score_eval: AtomicU64::new(0),
+            metadata: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicTTEntry {
+    fn load(&self) -> Option<TTEntry> {
+        let before = self.sequence.load(AtomicOrdering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let key = self.key.load(AtomicOrdering::Relaxed);
+        if key == 0 {
+            return None;
+        }
+        let score_eval = self.score_eval.load(AtomicOrdering::Relaxed);
+        let metadata = self.metadata.load(AtomicOrdering::Relaxed);
+        let after = self.sequence.load(AtomicOrdering::Acquire);
+        if before != after || after & 1 != 0 {
+            return None;
+        }
+        Some(unpack_tt_entry(key, score_eval, metadata))
+    }
+
+    fn store(&self, entry: TTEntry) {
+        let mut sequence = self.sequence.load(AtomicOrdering::Relaxed);
+        loop {
+            if sequence & 1 != 0 {
+                std::hint::spin_loop();
+                sequence = self.sequence.load(AtomicOrdering::Relaxed);
+                continue;
+            }
+            match self.sequence.compare_exchange_weak(
+                sequence,
+                sequence.wrapping_add(1),
+                AtomicOrdering::Acquire,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => sequence = current,
+            }
+        }
+        let (score_eval, metadata) = pack_tt_entry(entry);
+        self.key.store(entry.key, AtomicOrdering::Relaxed);
+        self.score_eval.store(score_eval, AtomicOrdering::Relaxed);
+        self.metadata.store(metadata, AtomicOrdering::Relaxed);
+        self.sequence
+            .store(sequence.wrapping_add(2), AtomicOrdering::Release);
+    }
+
+    fn clear(&self) {
+        self.store(TTEntry::default());
+    }
+}
+
+#[derive(Debug, Default)]
+struct TTCluster {
+    entries: [AtomicTTEntry; TT_CLUSTER_SIZE],
 }
 
 #[derive(Debug)]
 struct SharedTranspositionTable {
-    shards: Vec<TTShard>,
-    shard_mask: usize,
-    local_mask: usize,
-    clusters_per_shard: usize,
+    clusters: Vec<TTCluster>,
+    cluster_mask: usize,
 }
 
 impl SharedTranspositionTable {
@@ -152,50 +217,31 @@ impl SharedTranspositionTable {
         let entry_size = size_of::<TTCluster>().max(1);
         let mut count = (bytes / entry_size).max(TT_SHARD_COUNT);
         count = round_down_power_of_two(count);
-        if count < TT_SHARD_COUNT {
-            count = TT_SHARD_COUNT;
-        }
-        let clusters_per_shard = (count / TT_SHARD_COUNT).max(1);
-        let shards = (0..TT_SHARD_COUNT)
-            .map(|_| TTShard {
-                clusters: Mutex::new(vec![
-                    TTCluster {
-                        entries: [TTEntry::default(); TT_CLUSTER_SIZE],
-                    };
-                    clusters_per_shard
-                ]),
-            })
-            .collect();
+        count = count.max(TT_SHARD_COUNT);
+        let clusters = (0..count).map(|_| TTCluster::default()).collect();
         Self {
-            shards,
-            shard_mask: TT_SHARD_COUNT - 1,
-            local_mask: clusters_per_shard - 1,
-            clusters_per_shard,
+            clusters,
+            cluster_mask: count - 1,
         }
     }
 
     fn clear(&self) {
-        for shard in &self.shards {
-            let mut clusters = shard.clusters.lock();
-            for cluster in clusters.iter_mut() {
-                *cluster = TTCluster {
-                    entries: [TTEntry::default(); TT_CLUSTER_SIZE],
-                };
+        for cluster in &self.clusters {
+            for entry in &cluster.entries {
+                entry.clear();
             }
         }
     }
 
     fn hashfull(&self) -> u16 {
-        let sample = (self.shards.len() * self.clusters_per_shard).min(250);
+        let sample = self.clusters.len().min(250);
         if sample == 0 {
             return 0;
         }
         let mut used = 0;
         for index in 0..sample {
-            let (shard_index, local_index) = self.shard_and_local(index as u64);
-            let clusters = self.shards[shard_index].clusters.lock();
-            for entry in clusters[local_index].entries {
-                if entry.key != 0 {
+            for entry in &self.clusters[index].entries {
+                if entry.load().is_some() {
                     used += 1;
                 }
             }
@@ -204,11 +250,10 @@ impl SharedTranspositionTable {
     }
 
     fn probe(&self, key: u64) -> Option<TTEntry> {
-        let (shard_index, local_index) = self.shard_and_local(key);
-        let clusters = self.shards[shard_index].clusters.lock();
-        clusters[local_index]
+        self.clusters[self.cluster_index(key)]
             .entries
-            .into_iter()
+            .iter()
+            .filter_map(AtomicTTEntry::load)
             .find(|entry| entry.key == key)
     }
 
@@ -222,18 +267,18 @@ impl SharedTranspositionTable {
         bound: Bound,
         age: u8,
     ) {
-        let (shard_index, local_index) = self.shard_and_local(key);
-        let mut clusters = self.shards[shard_index].clusters.lock();
-        let cluster = &mut clusters[local_index];
+        let cluster = &self.clusters[self.cluster_index(key)];
         let mut replacement_index = 0;
         for index in 0..TT_CLUSTER_SIZE {
-            let entry = cluster.entries[index];
+            let entry = cluster.entries[index].load().unwrap_or_default();
             if entry.key == key || entry.key == 0 {
                 replacement_index = index;
                 break;
             }
 
-            let candidate = cluster.entries[replacement_index];
+            let candidate = cluster.entries[replacement_index]
+                .load()
+                .unwrap_or_default();
             if candidate.key == 0 {
                 continue;
             }
@@ -250,7 +295,9 @@ impl SharedTranspositionTable {
             }
         }
 
-        let candidate = cluster.entries[replacement_index];
+        let candidate = cluster.entries[replacement_index]
+            .load()
+            .unwrap_or_default();
         let exact_with_depth_margin = matches!(bound, Bound::Exact)
             && depth + TT_EXACT_REPLACE_DEPTH_MARGIN >= candidate.depth;
         if candidate.age != age
@@ -270,7 +317,7 @@ impl SharedTranspositionTable {
             } else {
                 (0, false)
             };
-            cluster.entries[replacement_index] = TTEntry {
+            cluster.entries[replacement_index].store(TTEntry {
                 key,
                 depth,
                 score,
@@ -279,16 +326,44 @@ impl SharedTranspositionTable {
                 bound,
                 age,
                 has_eval,
-            };
+            });
         }
     }
 
-    fn shard_and_local(&self, key: u64) -> (usize, usize) {
-        let index = key as usize & ((self.clusters_per_shard * TT_SHARD_COUNT) - 1);
-        (
-            index & self.shard_mask,
-            (index >> TT_SHARD_COUNT.trailing_zeros()) & self.local_mask,
-        )
+    fn cluster_index(&self, key: u64) -> usize {
+        key as usize & self.cluster_mask
+    }
+}
+
+fn pack_tt_entry(entry: TTEntry) -> (u64, u64) {
+    let score_eval = entry.score as u32 as u64 | ((entry.eval as u32 as u64) << 32);
+    let bound = match entry.bound {
+        Bound::Upper => 0_u64,
+        Bound::Lower => 1,
+        Bound::Exact => 2,
+    };
+    let metadata = entry.best_move.raw() as u64
+        | ((entry.depth as u16 as u64) << 16)
+        | (bound << 32)
+        | ((entry.age as u64) << 34)
+        | ((entry.has_eval as u64) << 42);
+    (score_eval, metadata)
+}
+
+fn unpack_tt_entry(key: u64, score_eval: u64, metadata: u64) -> TTEntry {
+    TTEntry {
+        key,
+        score: score_eval as u32 as i32,
+        eval: (score_eval >> 32) as u32 as i32,
+        best_move: Move::from_raw(metadata as u16),
+        depth: ((metadata >> 16) as u16) as i16,
+        bound: match (metadata >> 32) & 0b11 {
+            1 => Bound::Lower,
+            2 => Bound::Exact,
+            _ => Bound::Upper,
+        },
+        age: ((metadata >> 34) & 0xff) as u8,
+        has_eval: ((metadata >> 42) & 1) != 0,
     }
 }
 
@@ -528,7 +603,7 @@ struct MoveEntry {
 }
 
 struct MainMovePicker {
-    moves: Vec<MoveEntry>,
+    moves: SmallVec<[MoveEntry; 128]>,
     tt_move: Move,
     quiets_generated: bool,
     index: usize,
@@ -543,7 +618,7 @@ impl MainMovePicker {
         in_check: bool,
     ) -> Self {
         let mut picker = Self {
-            moves: Vec::with_capacity(128),
+            moves: SmallVec::new(),
             tt_move,
             quiets_generated: in_check,
             index: 0,
@@ -619,7 +694,7 @@ impl MainMovePicker {
     fn push_ordered(
         &mut self,
         position: &Position,
-        moves: Vec<Move>,
+        moves: MoveList,
         tt_move: Move,
         context: &SearchContext,
         order_context: &MoveOrderContext,
@@ -632,7 +707,7 @@ impl MainMovePicker {
         let mut entries = moves
             .into_iter()
             .map(|mv| main_move_entry(position, mv, tt_move, &heuristics, order_context))
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 128]>>();
         entries.sort_by_key(|entry| Reverse(entry.order_score));
         self.moves.extend(entries);
     }
@@ -1612,7 +1687,7 @@ impl Searcher {
             let mv = root_line.mv;
             root.do_move_unchecked(mv).expect("root move must be legal");
             context.propagate_move(&mut root, mv);
-            let mut child_pv = Vec::new();
+            let mut child_pv = PvLine::new();
             let score = if index == 0 {
                 -negamax(
                     &mut root,
@@ -1678,7 +1753,7 @@ impl Searcher {
     ) -> WorkerSummary {
         let mut context = SearchContext::new(self.clone(), shared);
         let mut root = position.clone();
-        let mut pv = Vec::new();
+        let mut pv = PvLine::new();
         let score = negamax(
             &mut root,
             &mut context,
@@ -1694,7 +1769,7 @@ impl Searcher {
             vec![RootLine {
                 mv,
                 score,
-                pv: pv.clone(),
+                pv: pv.to_vec(),
             }]
         });
         WorkerSummary::from_context(context, lines)
@@ -1752,7 +1827,7 @@ impl Searcher {
                         let mut root = position.clone();
                         root.do_move_unchecked(mv).expect("root move must be legal");
                         context.propagate_move(&mut root, mv);
-                        let mut child_pv = Vec::new();
+                        let mut child_pv = PvLine::new();
                         let current_alpha = shared_alpha.load(AtomicOrdering::Relaxed);
                         let score = if index == 0 {
                             -negamax(
@@ -1841,7 +1916,7 @@ fn negamax(
     ply: u8,
     prev_move: Option<Move>,
     allow_null_move: bool,
-    pv: &mut Vec<Move>,
+    pv: &mut PvLine,
 ) -> i32 {
     context.visit_node(ply);
     if context.should_stop() {
@@ -1991,7 +2066,7 @@ fn negamax(
         static_eval = Some(corrected_eval);
         if corrected_eval >= beta {
             let reduction = (3 + depth / 6).min(depth - 1);
-            let mut null_pv = Vec::new();
+            let mut null_pv = PvLine::new();
             position.do_null_move();
             let score = -negamax(
                 position,
@@ -2007,7 +2082,7 @@ fn negamax(
             position.undo_null_move();
             if score >= beta {
                 if depth >= 8 {
-                    let mut verify_pv = Vec::new();
+                    let mut verify_pv = PvLine::new();
                     let verify = negamax(
                         position,
                         context,
@@ -2032,7 +2107,7 @@ fn negamax(
     if !root_node && !in_check && tt_move.is_none() && depth >= 5 {
         let iid_depth = if pv_node { depth - 2 } else { depth / 2 };
         if iid_depth > 0 && iid_depth < depth {
-            let mut iid_pv = Vec::new();
+            let mut iid_pv = PvLine::new();
             let _ = negamax(
                 position,
                 context,
@@ -2085,7 +2160,7 @@ fn negamax(
                     .do_move_with_check_hint(mv, position.gives_check(mv))
                     .expect("legal capture");
                 context.propagate_move(position, mv);
-                let mut child_pv = Vec::new();
+                let mut child_pv = PvLine::new();
                 let mut score = -qsearch(
                     position,
                     context,
@@ -2140,9 +2215,9 @@ fn negamax(
 
     let mut best_move = Move::NONE;
     let mut best_score = -INF;
-    let mut best_pv = Vec::new();
-    let mut searched_quiets: Vec<(Piece, Move)> = Vec::new();
-    let mut searched_captures: Vec<(Piece, Move, PieceKind)> = Vec::new();
+    let mut best_pv = PvLine::new();
+    let mut searched_quiets: SmallVec<[(Piece, Move); 64]> = SmallVec::new();
+    let mut searched_captures: SmallVec<[(Piece, Move, PieceKind); 32]> = SmallVec::new();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
     let pawn_key = position.pawn_hash();
     let killers = context.killer_pair(ply);
@@ -2234,7 +2309,7 @@ fn negamax(
             .do_move_with_check_hint(mv, gives_check)
             .expect("legal move");
         context.propagate_move(position, mv);
-        let mut child_pv = Vec::new();
+        let mut child_pv = PvLine::new();
         let score = if searched_index == 0 {
             -negamax(
                 position,
@@ -2409,7 +2484,7 @@ fn qsearch(
     ply: u8,
     prev_move: Option<Move>,
     checks_left: u8,
-    pv: &mut Vec<Move>,
+    pv: &mut PvLine,
 ) -> i32 {
     context.visit_qnode(ply);
     if context.should_stop() {
@@ -2463,14 +2538,14 @@ fn qsearch(
         order_moves(position, &mut evasions, tt_move, context, ply, prev_move);
         let mut best_score = -INF;
         let mut best_move = Move::NONE;
-        let mut best_pv = Vec::new();
+        let mut best_pv = PvLine::new();
         for mv in evasions {
             if context.should_stop() {
                 break;
             }
             position.do_move_unchecked(mv).expect("legal evasion");
             context.propagate_move(position, mv);
-            let mut child_pv = Vec::new();
+            let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
                 context,
@@ -2549,7 +2624,7 @@ fn qsearch(
             }
             position.do_move_unchecked(mv).expect("legal capture");
             context.propagate_move(position, mv);
-            let mut child_pv = Vec::new();
+            let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
                 context,
@@ -2580,7 +2655,7 @@ fn qsearch(
 
     let mut best_score = stand_pat;
     let mut best_move = Move::NONE;
-    let mut best_pv = Vec::new();
+    let mut best_pv = PvLine::new();
     for mv in moves {
         if context.should_stop() {
             break;
@@ -2590,7 +2665,7 @@ fn qsearch(
         }
         position.do_move_unchecked(mv).expect("legal capture");
         context.propagate_move(position, mv);
-        let mut child_pv = Vec::new();
+        let mut child_pv = PvLine::new();
         let score = -qsearch(
             position,
             context,
@@ -2639,7 +2714,7 @@ fn qsearch(
                 .do_move_with_check_hint(mv, true)
                 .expect("legal quiet check");
             context.propagate_move(position, mv);
-            let mut child_pv = Vec::new();
+            let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
                 context,
@@ -2747,18 +2822,6 @@ fn order_moves(
                 + heuristics.continuation_score(prev2_piece, prev2_to, moved, *mv)
                 + heuristics.low_ply_score(ply, *mv) * 2
                 + heuristics.pawn_history_score(pawn_key, moved, *mv) * 2;
-            let mover_value = piece_value(moved.kind);
-            let from_least = position.least_attacker_value(mv.from(), side.opposite());
-            let to_least = position.least_attacker_value_after_move(mv.to(), side.opposite(), *mv);
-            if to_least != 0 && to_least < mover_value {
-                score -= 96;
-            }
-            if from_least != 0
-                && from_least < mover_value
-                && (to_least == 0 || to_least >= mover_value)
-            {
-                score += 128;
-            }
         }
         -score
     });
@@ -2817,22 +2880,6 @@ fn main_move_entry(
             + heuristics.low_ply_score(order_context.ply, mv) * 2
             + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
         order_score += quiet_score;
-
-        let mover_value = piece_value(piece.kind);
-        let from_least =
-            position.least_attacker_value(mv.from(), order_context.side_to_move.opposite());
-        let to_least = position.least_attacker_value_after_move(
-            mv.to(),
-            order_context.side_to_move.opposite(),
-            mv,
-        );
-        if to_least != 0 && to_least < mover_value {
-            order_score -= 96;
-        }
-        if from_least != 0 && from_least < mover_value && (to_least == 0 || to_least >= mover_value)
-        {
-            order_score += 128;
-        }
     }
 
     MoveEntry {
@@ -2866,8 +2913,13 @@ fn order_qsearch_captures(
             return -score;
         };
         let moved = position.piece_at(mv.from()).expect("capture piece");
+        let see_score = capture_order_see_score(position, moved, *mv, captured.kind);
         score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
+            + see_score * 4
             + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
+        if see_score < 0 {
+            score += see_score * 8;
+        }
         -score
     });
 }
@@ -2882,7 +2934,7 @@ fn capture_order_see_score(
     if material_delta >= 0 {
         material_delta
     } else {
-        position.see(mv)
+        position.see_legal_capture(mv)
     }
 }
 
@@ -3058,7 +3110,7 @@ fn singular_extension(
 
         position.do_move_unchecked(mv).expect("legal move");
         context.propagate_move(position, mv);
-        let mut child_pv = Vec::new();
+        let mut child_pv = PvLine::new();
         let score = -negamax(
             position,
             context,
