@@ -1508,7 +1508,12 @@ impl Searcher {
             }
 
             sort_root_lines(&mut summary.lines);
-            root_lines = summary.lines.clone();
+            let root_search_complete = summary.lines.len() >= root_lines.len();
+            if root_search_complete {
+                root_lines = summary.lines.clone();
+            } else {
+                merge_root_lines(&mut root_lines, &summary.lines);
+            }
 
             let elapsed = shared.elapsed();
             let nodes = shared.global_nodes.load(AtomicOrdering::Relaxed);
@@ -1517,10 +1522,15 @@ impl Searcher {
             } else {
                 ((nodes as f64 / elapsed.as_secs_f64()) as u64).max(1)
             };
-            let multi_pv = self.options.multi_pv.min(root_lines.len());
-            for (index, line) in root_lines.iter().take(multi_pv).enumerate() {
+            let report_lines = if root_search_complete {
+                &root_lines
+            } else {
+                &summary.lines
+            };
+            let multi_pv = self.options.multi_pv.min(report_lines.len());
+            for (index, line) in report_lines.iter().take(multi_pv).enumerate() {
                 let report = SearchReport {
-                    best_move: root_lines[0].mv,
+                    best_move: line.mv,
                     ponder_move: line.pv.get(1).copied().unwrap_or(Move::NONE),
                     score: line.score,
                     depth,
@@ -3173,6 +3183,15 @@ fn sort_root_lines(lines: &mut [RootLine]) {
     lines.sort_by(|left, right| right.score.cmp(&left.score));
 }
 
+fn merge_root_lines(existing: &mut [RootLine], updates: &[RootLine]) {
+    for line in &mut *existing {
+        if let Some(updated) = updates.iter().find(|candidate| candidate.mv == line.mv) {
+            *line = updated.clone();
+        }
+    }
+    sort_root_lines(existing);
+}
+
 fn tt_score_to_value(score: i32, ply: u8) -> i32 {
     if score < -MATE_SCORE {
         score + i32::from(ply)
@@ -3293,6 +3312,46 @@ mod tests {
         assert!(!report.best_move.is_none());
         assert_eq!(report.depth, 2);
         assert_eq!(report.pv.first().copied(), Some(report.best_move));
+    }
+
+    #[test]
+    fn partial_root_results_preserve_undispatched_moves() {
+        let square = |index| Square::from_index(index);
+        let move_a = Move::new(square(0), square(1));
+        let move_b = Move::new(square(2), square(3));
+        let move_c = Move::new(square(4), square(5));
+        let mut existing = vec![
+            RootLine {
+                mv: move_a,
+                score: 10,
+                pv: vec![move_a],
+            },
+            RootLine {
+                mv: move_b,
+                score: 20,
+                pv: vec![move_b],
+            },
+            RootLine {
+                mv: move_c,
+                score: 30,
+                pv: vec![move_c],
+            },
+        ];
+        let updates = vec![RootLine {
+            mv: move_a,
+            score: 40,
+            pv: vec![move_a, move_b],
+        }];
+
+        merge_root_lines(&mut existing, &updates);
+
+        assert_eq!(existing.len(), 3);
+        assert_eq!(existing[0].mv, move_a);
+        assert_eq!(existing[0].score, 40);
+        assert_eq!(existing[1].mv, move_c);
+        assert_eq!(existing[1].score, 30);
+        assert_eq!(existing[2].mv, move_b);
+        assert_eq!(existing[2].score, 20);
     }
 
     #[test]
