@@ -3445,6 +3445,8 @@ mod tests {
         assert!(reports.len() >= 2);
         assert_eq!(reports[0].pv_index, 1);
         assert_eq!(reports[1].pv_index, 2);
+        assert_eq!(reports[0].best_move, reports[0].pv[0]);
+        assert_eq!(reports[1].best_move, reports[1].pv[0]);
     }
 
     #[test]
