@@ -1,9 +1,9 @@
 use std::cmp::Reverse;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
 };
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
+const LMR_TABLE_SIZE: usize = MAX_KILLER_PLY;
 type PvLine = SmallVec<[Move; 128]>;
 
 pub type Reporter = Arc<dyn Fn(SearchReport) + Send + Sync + 'static>;
@@ -3126,7 +3127,23 @@ fn lmr_reduction(depth: i32, move_count: i32) -> i32 {
     if depth <= 1 || move_count <= 1 {
         return 0;
     }
-    (0.75 + f64::ln(depth as f64) * f64::ln(move_count as f64) / 2.25) as i32
+    let depth = (depth as usize).min(LMR_TABLE_SIZE - 1);
+    let move_count = (move_count as usize).min(LMR_TABLE_SIZE - 1);
+    lmr_table()[depth][move_count]
+}
+
+fn lmr_table() -> &'static [[i32; LMR_TABLE_SIZE]; LMR_TABLE_SIZE] {
+    static TABLE: OnceLock<[[i32; LMR_TABLE_SIZE]; LMR_TABLE_SIZE]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [[0_i32; LMR_TABLE_SIZE]; LMR_TABLE_SIZE];
+        for (depth, row) in table.iter_mut().enumerate().skip(2) {
+            for (move_count, reduction) in row.iter_mut().enumerate().skip(2) {
+                *reduction =
+                    (0.75 + f64::ln(depth as f64) * f64::ln(move_count as f64) / 2.25) as i32;
+            }
+        }
+        table
+    })
 }
 
 fn singular_extension(
@@ -3352,6 +3369,17 @@ mod tests {
         assert_eq!(existing[1].score, 30);
         assert_eq!(existing[2].mv, move_b);
         assert_eq!(existing[2].score, 20);
+    }
+
+    #[test]
+    fn lmr_table_matches_reduction_formula() {
+        for depth in 2..LMR_TABLE_SIZE as i32 {
+            for move_count in 2..LMR_TABLE_SIZE as i32 {
+                let expected =
+                    (0.75 + f64::ln(depth as f64) * f64::ln(move_count as f64) / 2.25) as i32;
+                assert_eq!(lmr_reduction(depth, move_count), expected);
+            }
+        }
     }
 
     #[test]
