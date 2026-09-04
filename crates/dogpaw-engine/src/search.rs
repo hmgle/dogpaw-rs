@@ -3431,6 +3431,62 @@ mod tests {
     }
 
     #[test]
+    fn parallel_root_search_preserves_partial_candidate_set() {
+        let mut searcher = Searcher::without_default_network();
+        searcher.set_option("Threads", "2").unwrap();
+
+        let mut position = Position::default();
+        let root_lines = position
+            .generate_legal_moves_mut(false)
+            .into_iter()
+            .map(|mv| RootLine {
+                mv,
+                // Model finite scores from a prior iteration so soft-limit dispatch can stop.
+                score: -10_000,
+                pv: vec![mv],
+            })
+            .collect::<Vec<_>>();
+        assert!(root_lines.len() > 2);
+
+        let shared = Arc::new(SharedSearchControl {
+            stopper: SearchStopper::default(),
+            start: Instant::now(),
+            soft_limit: Some(Duration::ZERO),
+            hard_limit: None,
+            max_nodes: None,
+            global_nodes: AtomicU64::new(0),
+        });
+        let summary = searcher.search_root_parallel(
+            &position,
+            &root_lines,
+            5,
+            -INF,
+            INF,
+            2,
+            0,
+            Arc::clone(&shared),
+        );
+
+        assert!(summary.lines.len() >= 2);
+        assert!(summary.lines.len() < root_lines.len());
+        assert!(
+            summary
+                .lines
+                .iter()
+                .all(|line| line.pv.first().copied() == Some(line.mv))
+        );
+
+        let mut retained = root_lines.clone();
+        merge_root_lines(&mut retained, &summary.lines);
+        assert_eq!(retained.len(), root_lines.len());
+        assert!(
+            root_lines
+                .iter()
+                .all(|line| retained.iter().any(|retained| retained.mv == line.mv))
+        );
+    }
+
+    #[test]
     fn loop_regression_does_not_prefer_false_repetition_win() {
         let searcher = Searcher::new().unwrap();
         let position =
