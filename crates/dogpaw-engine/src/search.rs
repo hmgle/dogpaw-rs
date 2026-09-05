@@ -32,8 +32,6 @@ const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
 const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
-const QUIET_CHECK_ORDER_BONUS: i32 = 1_200;
-const CAPTURE_CHECK_ORDER_BONUS: i32 = 600;
 const ENABLE_SINGULAR_EXTENSION: bool = true;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
@@ -2166,7 +2164,6 @@ fn negamax(
                 context,
                 ply,
                 prev_move,
-                false,
             );
             for mv in capture_moves {
                 if !position.see_sign_legal_capture(mv, 0) {
@@ -2551,15 +2548,7 @@ fn qsearch(
             return -MATE + ply as i32;
         }
 
-        order_moves(
-            position,
-            &mut evasions,
-            tt_move,
-            context,
-            ply,
-            prev_move,
-            false,
-        );
+        order_moves(position, &mut evasions, tt_move, context, ply, prev_move);
         let mut best_score = -INF;
         let mut best_move = Move::NONE;
         let mut best_pv = PvLine::new();
@@ -2640,7 +2629,7 @@ fn qsearch(
         return stand_pat;
     }
 
-    order_qsearch_captures(position, &mut moves, tt_move, context, checks_left > 0);
+    order_qsearch_captures(position, &mut moves, tt_move, context);
     if stand_pat >= beta - 110 {
         for &mv in &moves {
             if !position.see_sign_legal_capture(mv, 0) {
@@ -2726,7 +2715,6 @@ fn qsearch(
             context,
             ply,
             prev_move,
-            false,
         );
         for (searched, mv) in quiet_checks.into_iter().enumerate() {
             if searched >= 4 {
@@ -2808,7 +2796,6 @@ fn order_moves(
     context: &SearchContext,
     ply: u8,
     _prev_move: Option<Move>,
-    include_check_bonus: bool,
 ) {
     let killers = context.killer_pair(ply);
     let side = position.side_to_move();
@@ -2830,9 +2817,6 @@ fn order_moves(
             score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
                 + see_score * 4
                 + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
-            if include_check_bonus && position.gives_check(*mv) {
-                score += CAPTURE_CHECK_ORDER_BONUS;
-            }
             if see_score < 0 {
                 score += see_score * 8;
             }
@@ -2851,9 +2835,6 @@ fn order_moves(
                 + heuristics.continuation_score(prev2_piece, prev2_to, moved, *mv)
                 + heuristics.low_ply_score(ply, *mv) * 2
                 + heuristics.pawn_history_score(pawn_key, moved, *mv) * 2;
-            if include_check_bonus && position.gives_check(*mv) {
-                score += QUIET_CHECK_ORDER_BONUS;
-            }
             // Keep tactical safety independent of learned history: otherwise LMR can give a
             // hanging high-value move an artificially shallow search and promote it into the TT.
             let mover_value = piece_value(moved.kind);
@@ -2898,9 +2879,6 @@ fn main_move_entry(
         order_score += 20_000 + captured_value * 16 - piece_value(piece.kind) / 8
             + see_score * 4
             + heuristics.capture_history_score(piece, mv, captured_kind) * 2;
-        if gives_check {
-            order_score += CAPTURE_CHECK_ORDER_BONUS;
-        }
         if see_score < 0 {
             order_score += see_score * 8;
         }
@@ -2929,9 +2907,6 @@ fn main_move_entry(
             + heuristics.low_ply_score(order_context.ply, mv) * 2
             + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
         order_score += quiet_score;
-        if gives_check {
-            order_score += QUIET_CHECK_ORDER_BONUS;
-        }
 
         // This is also used by the staged main picker, not only the fallback sorter above.
         let mover_value = piece_value(piece.kind);
@@ -2971,7 +2946,6 @@ fn order_qsearch_captures(
     moves: &mut [Move],
     tt_move: Move,
     context: &SearchContext,
-    include_check_bonus: bool,
 ) {
     let heuristics = context.searcher.heuristics.lock();
     moves.sort_by_cached_key(|mv| {
@@ -2987,9 +2961,6 @@ fn order_qsearch_captures(
         score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
             + see_score * 4
             + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
-        if include_check_bonus && position.gives_check(*mv) {
-            score += CAPTURE_CHECK_ORDER_BONUS;
-        }
         if see_score < 0 {
             score += see_score * 8;
         }
