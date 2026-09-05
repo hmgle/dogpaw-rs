@@ -1,9 +1,9 @@
 use std::cmp::Reverse;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
 };
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -32,12 +32,18 @@ const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
 const TT_SHARD_COUNT: usize = 64;
 const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
+const QUIET_CHECK_ORDER_BONUS: i32 = 1_200;
+const CAPTURE_CHECK_ORDER_BONUS: i32 = 600;
 const ENABLE_SINGULAR_EXTENSION: bool = false;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
+// Keep the complete range used by the reduction helper. The table is u8 so it
+// remains substantially smaller than an i32 table while preserving the direct
+// formula for large test and diagnostic inputs.
+const LMR_TABLE_SIZE: usize = 256;
 type PvLine = SmallVec<[Move; 128]>;
 
 pub type Reporter = Arc<dyn Fn(SearchReport) + Send + Sync + 'static>;
@@ -2814,6 +2820,9 @@ fn order_moves(
             score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
                 + see_score * 4
                 + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
+            if position.gives_check(*mv) {
+                score += CAPTURE_CHECK_ORDER_BONUS;
+            }
             if see_score < 0 {
                 score += see_score * 8;
             }
@@ -2832,6 +2841,9 @@ fn order_moves(
                 + heuristics.continuation_score(prev2_piece, prev2_to, moved, *mv)
                 + heuristics.low_ply_score(ply, *mv) * 2
                 + heuristics.pawn_history_score(pawn_key, moved, *mv) * 2;
+            if position.gives_check(*mv) {
+                score += QUIET_CHECK_ORDER_BONUS;
+            }
             // Keep tactical safety independent of learned history: otherwise LMR can give a
             // hanging high-value move an artificially shallow search and promote it into the TT.
             let mover_value = piece_value(moved.kind);
@@ -2876,6 +2888,9 @@ fn main_move_entry(
         order_score += 20_000 + captured_value * 16 - piece_value(piece.kind) / 8
             + see_score * 4
             + heuristics.capture_history_score(piece, mv, captured_kind) * 2;
+        if gives_check {
+            order_score += CAPTURE_CHECK_ORDER_BONUS;
+        }
         if see_score < 0 {
             order_score += see_score * 8;
         }
@@ -2904,6 +2919,9 @@ fn main_move_entry(
             + heuristics.low_ply_score(order_context.ply, mv) * 2
             + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
         order_score += quiet_score;
+        if gives_check {
+            order_score += QUIET_CHECK_ORDER_BONUS;
+        }
 
         // This is also used by the staged main picker, not only the fallback sorter above.
         let mover_value = piece_value(piece.kind);
@@ -2958,6 +2976,9 @@ fn order_qsearch_captures(
         score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
             + see_score * 4
             + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
+        if position.gives_check(*mv) {
+            score += CAPTURE_CHECK_ORDER_BONUS;
+        }
         if see_score < 0 {
             score += see_score * 8;
         }
@@ -3126,7 +3147,23 @@ fn lmr_reduction(depth: i32, move_count: i32) -> i32 {
     if depth <= 1 || move_count <= 1 {
         return 0;
     }
-    (0.75 + f64::ln(depth as f64) * f64::ln(move_count as f64) / 2.25) as i32
+    let depth = (depth as usize).min(LMR_TABLE_SIZE - 1);
+    let move_count = (move_count as usize).min(LMR_TABLE_SIZE - 1);
+    i32::from(lmr_table()[depth][move_count])
+}
+
+fn lmr_table() -> &'static [[u8; LMR_TABLE_SIZE]; LMR_TABLE_SIZE] {
+    static TABLE: OnceLock<[[u8; LMR_TABLE_SIZE]; LMR_TABLE_SIZE]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [[0_u8; LMR_TABLE_SIZE]; LMR_TABLE_SIZE];
+        for (depth, row) in table.iter_mut().enumerate().skip(2) {
+            for (move_count, reduction) in row.iter_mut().enumerate().skip(2) {
+                *reduction =
+                    (0.75 + f64::ln(depth as f64) * f64::ln(move_count as f64) / 2.25) as u8;
+            }
+        }
+        table
+    })
 }
 
 fn singular_extension(
