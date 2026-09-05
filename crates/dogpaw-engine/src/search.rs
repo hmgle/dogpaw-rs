@@ -34,7 +34,7 @@ const TT_SHARD_COUNT: usize = 64;
 const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
 const QUIET_CHECK_ORDER_BONUS: i32 = 1_200;
 const CAPTURE_CHECK_ORDER_BONUS: i32 = 600;
-const ENABLE_SINGULAR_EXTENSION: bool = false;
+const ENABLE_SINGULAR_EXTENSION: bool = true;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
@@ -2308,8 +2308,8 @@ fn negamax(
             && !root_node
             && !in_check
             && !pv_node
-            && matches!(tt_bound, Bound::Lower | Bound::Exact)
-            && tt_depth + 2 >= depth as i16
+            && matches!(tt_bound, Bound::Exact)
+            && tt_depth >= depth as i16
             && tt_score.abs() < MATE_SCORE
             && singular_extension(position, context, tt_move, tt_score, depth, ply)
         {
