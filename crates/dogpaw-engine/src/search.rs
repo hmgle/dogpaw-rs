@@ -2456,6 +2456,14 @@ fn negamax(
             searched_captures.push((move_piece, mv, captured_kind));
         }
     }
+
+    // A time/node stop can happen before this node searches any move.  In that
+    // case `best_score` is still the -INF sentinel; returning it would make the
+    // parent negate it into a bogus +INF (the browser used to display scores
+    // such as 30002).  Propagate interruption as a neutral score instead.
+    if context.should_stop() {
+        return 0;
+    }
     *pv = best_pv;
     let bound = if best_score <= original_alpha {
         Bound::Upper
@@ -2586,6 +2594,9 @@ fn qsearch(
                 break;
             }
         }
+        if context.should_stop() {
+            return 0;
+        }
         *pv = best_pv;
         if !context.should_stop() {
             let bound = if best_score <= original_alpha {
@@ -2706,6 +2717,9 @@ fn qsearch(
             break;
         }
     }
+    if context.should_stop() {
+        return 0;
+    }
     if checks_left > 0 {
         let mut quiet_checks = position.generate_legal_quiet_checks_mut();
         order_moves(
@@ -2754,6 +2768,9 @@ fn qsearch(
                 context.beta_cuts += 1;
                 break;
             }
+        }
+        if context.should_stop() {
+            return 0;
         }
     }
     *pv = best_pv;
@@ -3573,6 +3590,32 @@ mod tests {
 
         assert_eq!(budget.soft_limit, Some(Duration::from_millis(1500)));
         assert_eq!(budget.hard_limit, Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn interrupted_search_never_returns_infinite_sentinel_score() {
+        let searcher = Searcher::new().unwrap();
+        let position = Position::from_fen(STARTPOS_FEN).unwrap();
+
+        // Exercise stops at different points in move generation and search.
+        // An interrupted node must not leak its -INF sentinel to the root.
+        for nodes in 1..=128 {
+            let report = searcher.search(
+                &position,
+                SearchLimits {
+                    depth: Some(8),
+                    nodes: Some(nodes),
+                    ..SearchLimits::default()
+                },
+                None,
+            );
+            assert!(
+                report.score.abs() < INF,
+                "nodes={nodes} score={} depth={}",
+                report.score,
+                report.depth
+            );
+        }
     }
 
     #[test]
