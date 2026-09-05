@@ -2184,7 +2184,7 @@ fn negamax(
                     0,
                     &mut child_pv,
                 );
-                if score >= probcut_beta {
+                if score >= probcut_beta && !context.should_stop() {
                     child_pv.clear();
                     score = -negamax(
                         position,
@@ -2199,6 +2199,9 @@ fn negamax(
                     );
                 }
                 position.undo_move();
+                if context.should_stop() {
+                    return 0;
+                }
                 if score >= probcut_beta {
                     context.searcher.tt_store(
                         key,
@@ -2457,10 +2460,9 @@ fn negamax(
         }
     }
 
-    // A time/node stop can happen before this node searches any move.  In that
-    // case `best_score` is still the -INF sentinel; returning it would make the
-    // parent negate it into a bogus +INF (the browser used to display scores
-    // such as 30002).  Propagate interruption as a neutral score instead.
+    // A stop before the main loop searches a move leaves best_score at -INF.
+    // Do not publish an incomplete PV or store that sentinel in the TT, where
+    // later searches could consume it as a valid bound.
     if context.should_stop() {
         return 0;
     }
@@ -3592,29 +3594,109 @@ mod tests {
         assert_eq!(budget.hard_limit, Some(Duration::from_millis(1500)));
     }
 
-    #[test]
-    fn interrupted_search_never_returns_infinite_sentinel_score() {
-        let searcher = Searcher::new().unwrap();
-        let position = Position::from_fen(STARTPOS_FEN).unwrap();
+    fn test_search_context(searcher: &Searcher, max_nodes: Option<u64>) -> SearchContext {
+        SearchContext::new(
+            searcher.clone(),
+            Arc::new(SharedSearchControl {
+                stopper: SearchStopper::default(),
+                start: Instant::now(),
+                soft_limit: None,
+                hard_limit: None,
+                max_nodes,
+                global_nodes: AtomicU64::new(0),
+            }),
+        )
+    }
 
-        // Exercise stops at different points in move generation and search.
-        // An interrupted node must not leak its -INF sentinel to the root.
-        for nodes in 1..=128 {
-            let report = searcher.search(
-                &position,
-                SearchLimits {
-                    depth: Some(8),
-                    nodes: Some(nodes),
-                    ..SearchLimits::default()
-                },
-                None,
-            );
-            assert!(
-                report.score.abs() < INF,
-                "nodes={nodes} score={} depth={}",
-                report.score,
-                report.depth
-            );
+    #[test]
+    fn interrupted_probcut_fail_low_does_not_poison_later_qsearch() {
+        let searcher = Searcher::without_default_network();
+        let fen = "3k5/9/9/9/9/9/9/9/r8/R3K4 w - - 0 1";
+        let mut position = Position::from_fen(fen).unwrap();
+        let key = position.key();
+        let mut context = test_search_context(&searcher, Some(2));
+        let mut pv = PvLine::new();
+
+        // Depth four enables ProbCut without IID. Disable null-move pruning
+        // and stop in the capture's qsearch, before the main move loop runs.
+        // Its neutral return fails the positive ProbCut threshold. Before
+        // the stop guards, the main loop then stored -INF - ply as Upper.
+        let score = negamax(
+            &mut position,
+            &mut context,
+            4,
+            -1,
+            0,
+            3,
+            None,
+            false,
+            &mut pv,
+        );
+        assert!(context.should_stop());
+        assert_eq!(context.qnodes, 1);
+        assert!(pv.is_empty());
+        assert_eq!(position.to_fen(), fen);
+        assert_eq!(position.key(), key);
+        let entry = searcher.tt_probe(key);
+
+        // Reuse the TT with a fresh search budget at a different ply. A
+        // poisoned Upper entry used to make this qsearch return -30002.
+        let mut resumed_context = test_search_context(&searcher, None);
+        let resumed_score = qsearch(
+            &mut position,
+            &mut resumed_context,
+            -INF,
+            INF,
+            1,
+            None,
+            0,
+            &mut pv,
+        );
+        assert!(
+            entry.is_none(),
+            "interrupted node stored {entry:?}; later qsearch returned {resumed_score}"
+        );
+        assert_eq!(score, 0);
+        assert_eq!(resumed_score, piece_value(PieceKind::Rook));
+    }
+
+    #[test]
+    fn interrupted_probcut_fail_high_does_not_store_lower_bound() {
+        let fen = "3k5/9/9/9/9/9/9/9/r8/R3K4 w - - 0 1";
+        for beta in [-200, -110] {
+            // Stop either in the initial qsearch or in the confirmation
+            // search. In both cases, 0 >= beta + 110 must not justify a
+            // Lower entry for an interrupted node.
+            for nodes in [2, 3] {
+                let searcher = Searcher::without_default_network();
+                let mut position = Position::from_fen(fen).unwrap();
+                let key = position.key();
+                let mut context = test_search_context(&searcher, Some(nodes));
+                let mut pv = PvLine::new();
+                let score = negamax(
+                    &mut position,
+                    &mut context,
+                    4,
+                    beta - 1,
+                    beta,
+                    3,
+                    None,
+                    false,
+                    &mut pv,
+                );
+
+                assert!(context.should_stop(), "beta={beta} nodes={nodes}");
+                assert_eq!(context.qnodes, 1);
+                assert_eq!(score, 0);
+                assert!(pv.is_empty());
+                assert_eq!(position.to_fen(), fen);
+                assert_eq!(position.key(), key);
+                let entry = searcher.tt_probe(key);
+                assert!(
+                    entry.is_none(),
+                    "beta={beta} nodes={nodes}: interrupted node stored {entry:?}"
+                );
+            }
         }
     }
 
