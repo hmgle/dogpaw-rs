@@ -1189,6 +1189,9 @@ impl Searcher {
         });
 
         let mut root = position.clone();
+        if let Some(network) = &self.nnue {
+            network.prepare_position(&mut root);
+        }
         let mut root_lines = root
             .generate_legal_moves_mut(false)
             .into_iter()
@@ -1259,13 +1262,8 @@ impl Searcher {
                     loop {
                         let alpha = (prev_score - window).max(-INF);
                         let beta = (prev_score + window).min(INF);
-                        summary = self.search_root_direct(
-                            position,
-                            depth,
-                            alpha,
-                            beta,
-                            Arc::clone(&shared),
-                        );
+                        summary =
+                            self.search_root_direct(&root, depth, alpha, beta, Arc::clone(&shared));
                         if shared.should_stop() && depth > 1 {
                             break;
                         }
@@ -1278,7 +1276,7 @@ impl Searcher {
                             window += window / 2;
                             if window > 512 {
                                 summary = self.search_root_direct(
-                                    position,
+                                    &root,
                                     depth,
                                     -INF,
                                     INF,
@@ -1292,7 +1290,7 @@ impl Searcher {
                             window += window / 2;
                             if window > 512 {
                                 summary = self.search_root_direct(
-                                    position,
+                                    &root,
                                     depth,
                                     -INF,
                                     INF,
@@ -1306,8 +1304,7 @@ impl Searcher {
                         break;
                     }
                 } else {
-                    summary =
-                        self.search_root_direct(position, depth, -INF, INF, Arc::clone(&shared));
+                    summary = self.search_root_direct(&root, depth, -INF, INF, Arc::clone(&shared));
                     if !summary.lines.is_empty() {
                         prev_score = summary.lines[0].score;
                     }
@@ -1383,7 +1380,7 @@ impl Searcher {
                     let beta = (prev_score + window).min(INF);
                     summary = if use_parallel {
                         self.search_root_parallel(
-                            position,
+                            &root,
                             &root_lines,
                             depth,
                             alpha,
@@ -1394,7 +1391,7 @@ impl Searcher {
                         )
                     } else {
                         self.search_root_serial(
-                            position,
+                            &root,
                             &root_lines,
                             depth,
                             alpha,
@@ -1418,7 +1415,7 @@ impl Searcher {
                         if window > 512 {
                             summary = if use_parallel {
                                 self.search_root_parallel(
-                                    position,
+                                    &root,
                                     &root_lines,
                                     depth,
                                     -INF,
@@ -1429,7 +1426,7 @@ impl Searcher {
                                 )
                             } else {
                                 self.search_root_serial(
-                                    position,
+                                    &root,
                                     &root_lines,
                                     depth,
                                     -INF,
@@ -1447,7 +1444,7 @@ impl Searcher {
                         if window > 512 {
                             summary = if use_parallel {
                                 self.search_root_parallel(
-                                    position,
+                                    &root,
                                     &root_lines,
                                     depth,
                                     -INF,
@@ -1458,7 +1455,7 @@ impl Searcher {
                                 )
                             } else {
                                 self.search_root_serial(
-                                    position,
+                                    &root,
                                     &root_lines,
                                     depth,
                                     -INF,
@@ -1477,7 +1474,7 @@ impl Searcher {
             } else {
                 summary = if use_parallel {
                     self.search_root_parallel(
-                        position,
+                        &root,
                         &root_lines,
                         depth,
                         -INF,
@@ -1488,7 +1485,7 @@ impl Searcher {
                     )
                 } else {
                     self.search_root_serial(
-                        position,
+                        &root,
                         &root_lines,
                         depth,
                         -INF,
@@ -1821,6 +1818,10 @@ impl Searcher {
                 let fail_high = Arc::clone(&fail_high);
                 handles.push(scope.spawn(move || {
                     let mut context = SearchContext::new(searcher, shared);
+                    let mut root = position.clone();
+                    if let Some(network) = &context.searcher.nnue {
+                        network.prepare_position(&mut root);
+                    }
                     let mut lines = Vec::new();
                     loop {
                         if context.should_stop() || fail_high.load(AtomicOrdering::Relaxed) {
@@ -1843,10 +1844,6 @@ impl Searcher {
                             break;
                         }
                         let mv = root_line.mv;
-                        let mut root = position.clone();
-                        if let Some(network) = &context.searcher.nnue {
-                            network.prepare_position(&mut root);
-                        }
                         root.do_move_unchecked(mv).expect("root move must be legal");
                         context.propagate_move(&mut root, mv);
                         let mut child_pv = PvLine::new();
@@ -1891,6 +1888,7 @@ impl Searcher {
                             }
                             score
                         };
+                        root.undo_move();
                         if context.should_stop() {
                             break;
                         }
