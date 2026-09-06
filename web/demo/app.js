@@ -321,7 +321,7 @@ async function runEngineMove(reason, opId) {
     refreshPosition();
     const soundType = state.position.inCheck ? "check" : wasCapture ? "capture" : "move";
     appendLog(
-      `引擎走子 ${report.bestMoveUci}，深度 ${report.depth}，分数 ${report.score}，用时 ${report.timeMs}ms。`,
+      `引擎走子 ${report.bestMoveUci}，深度 ${report.depth}，分数（引擎视角） ${report.score}，用时 ${report.timeMs}ms。`,
     );
     state.isThinking = false;
     render();

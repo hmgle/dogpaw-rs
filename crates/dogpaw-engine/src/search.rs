@@ -1692,6 +1692,9 @@ impl Searcher {
     ) -> WorkerSummary {
         let mut context = SearchContext::new(self.clone(), shared);
         let mut root = position.clone();
+        if let Some(network) = &self.nnue {
+            network.prepare_position(&mut root);
+        }
         let mut lines = Vec::with_capacity(root_lines.len());
         for (index, root_line) in root_lines.iter().enumerate() {
             if context.should_stop() {
@@ -1766,6 +1769,9 @@ impl Searcher {
     ) -> WorkerSummary {
         let mut context = SearchContext::new(self.clone(), shared);
         let mut root = position.clone();
+        if let Some(network) = &self.nnue {
+            network.prepare_position(&mut root);
+        }
         let mut pv = PvLine::new();
         let score = negamax(
             &mut root,
@@ -1838,6 +1844,9 @@ impl Searcher {
                         }
                         let mv = root_line.mv;
                         let mut root = position.clone();
+                        if let Some(network) = &context.searcher.nnue {
+                            network.prepare_position(&mut root);
+                        }
                         root.do_move_unchecked(mv).expect("root move must be legal");
                         context.propagate_move(&mut root, mv);
                         let mut child_pv = PvLine::new();

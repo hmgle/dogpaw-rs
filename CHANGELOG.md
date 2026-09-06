@@ -11,6 +11,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Seed the NNUE accumulator at the search root so browser searches spend
+  their time on deeper incremental search instead of repeated full rebuilds;
+  clarify that browser scores are reported from the engine's perspective.
+
 ## [0.1.1] - 2026-07-12
 
 - Restore attacker-aware move ordering so selective search does not promote tactically unsafe high-value moves through history and transposition-table scores.

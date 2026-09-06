@@ -348,6 +348,16 @@ impl NnueNetwork {
         child
     }
 
+    /// Prepare the position's accumulator before a search starts.
+    ///
+    /// Positions arriving from the UCCI/Wasm frontends may have a blank NNUE
+    /// state because moves are applied before a network is loaded.  Seeding
+    /// the root once lets every root child use incremental propagation instead
+    /// of rebuilding both perspectives independently.
+    pub(crate) fn prepare_position(&self, position: &mut Position) {
+        self.ensure_state(position);
+    }
+
     fn transform(
         &self,
         position: &Position,
@@ -724,6 +734,7 @@ mod tests {
         let network = NnueNetwork::default_network().unwrap();
 
         let mut parent = Position::default();
+        network.prepare_position(&mut parent);
         let (parent_score, _) = network.evaluate(&mut parent).unwrap();
         assert_eq!(parent_score, 106);
 
