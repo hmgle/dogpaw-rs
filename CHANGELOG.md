@@ -14,6 +14,9 @@ All notable changes to this project are documented in this file.
 - Seed the NNUE accumulator at the search root so browser searches spend
   their time on deeper incremental search instead of repeated full rebuilds;
   clarify that browser scores are reported from the engine's perspective.
+- Reuse one prepared search root per parallel worker and share the seeded
+  root across iterative deepening and aspiration retries instead of
+  recloning and re-preparing it for every candidate move.
 
 ## [0.1.1] - 2026-07-12
 
