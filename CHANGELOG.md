@@ -11,6 +11,17 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Recompute SEE attackers after each exchange so disappearing cannon
+  screens do not turn safe captures into apparent material losses.
+- Recognize Xiangqi stalemate before transposition-table and static-score
+  cutoffs, with a short-circuit legal-move check that avoids cloning history.
+- Bound main and quiescence search by the available ply buffers and clamp
+  explicit depth requests, resolving terminal positions before the limit.
+- Preserve quiet checks when there are no captures and retain negative-SEE
+  checking captures only when legal-evasion checks confirm immediate mate;
+  stop searching quiet checks after a capture beta cutoff.
+- Avoid NNUE diagnostic-string allocation on the search path and reuse
+  already-computed accumulators while preserving public scores and traces.
 - Seed the NNUE accumulator at the search root so browser searches spend
   their time on deeper incremental search instead of repeated full rebuilds;
   clarify that browser scores are reported from the engine's perspective.
