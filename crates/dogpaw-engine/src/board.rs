@@ -619,8 +619,28 @@ impl Position {
     }
 
     pub fn has_legal_moves(&self) -> bool {
-        let mut clone = self.clone();
-        !clone.generate_legal_moves_mut(false).is_empty()
+        let occupied = self.occupied();
+        let mut moves = MoveList::new();
+        for index in 0..BOARD_LEN {
+            let Some(piece) = self.board[index] else {
+                continue;
+            };
+            if piece.color != self.side_to_move {
+                continue;
+            }
+            moves.clear();
+            self.generate_piece_moves(
+                Square::from_index(index as u8),
+                piece,
+                occupied,
+                false,
+                &mut moves,
+            );
+            if moves.iter().any(|&mv| self.is_legal(mv)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn do_move(&mut self, mv: Move) -> Result<(), MoveError> {
@@ -1360,17 +1380,28 @@ impl Position {
             if piece.color != self.side_to_move {
                 continue;
             }
-            match piece.kind {
-                PieceKind::Rook => self.generate_rook_moves(sq, occupied, captures_only, out),
-                PieceKind::Advisor => self.generate_advisor_moves(sq, piece, captures_only, out),
-                PieceKind::Cannon => self.generate_cannon_moves(sq, occupied, captures_only, out),
-                PieceKind::Pawn => self.generate_pawn_moves(sq, piece, captures_only, out),
-                PieceKind::Knight => self.generate_knight_moves(sq, occupied, captures_only, out),
-                PieceKind::Bishop => {
-                    self.generate_bishop_moves(sq, piece, occupied, captures_only, out)
-                }
-                PieceKind::King => self.generate_king_moves(sq, piece, captures_only, out),
+            self.generate_piece_moves(sq, piece, occupied, captures_only, out);
+        }
+    }
+
+    fn generate_piece_moves(
+        &self,
+        sq: Square,
+        piece: Piece,
+        occupied: attacks::Bitboard,
+        captures_only: bool,
+        out: &mut MoveList,
+    ) {
+        match piece.kind {
+            PieceKind::Rook => self.generate_rook_moves(sq, occupied, captures_only, out),
+            PieceKind::Advisor => self.generate_advisor_moves(sq, piece, captures_only, out),
+            PieceKind::Cannon => self.generate_cannon_moves(sq, occupied, captures_only, out),
+            PieceKind::Pawn => self.generate_pawn_moves(sq, piece, captures_only, out),
+            PieceKind::Knight => self.generate_knight_moves(sq, occupied, captures_only, out),
+            PieceKind::Bishop => {
+                self.generate_bishop_moves(sq, piece, occupied, captures_only, out)
             }
+            PieceKind::King => self.generate_king_moves(sq, piece, captures_only, out),
         }
     }
 
@@ -2383,6 +2414,9 @@ mod tests {
         for captures_only in [false, true] {
             let expected = sorted_raw_moves(reference_legal_moves(position, captures_only));
             let actual = sorted_raw_moves(position.generate_legal_moves_mut(captures_only));
+            if !captures_only {
+                assert_eq!(position.has_legal_moves(), !expected.is_empty());
+            }
             assert_eq!(
                 actual,
                 expected,

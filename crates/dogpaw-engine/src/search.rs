@@ -1955,6 +1955,13 @@ fn negamax(
         return 0;
     }
 
+    // Xiangqi stalemate is a loss, even when static evaluation or a cached
+    // bound would otherwise cut off before move generation.
+    if !position.has_legal_moves() {
+        pv.clear();
+        return -MATE + i32::from(ply);
+    }
+
     let original_alpha = alpha;
     let root_node = ply == 0;
     let pv_node = alpha != beta - 1;
@@ -2265,7 +2272,7 @@ fn negamax(
         }
         move_picker.append_quiets(position, context, &order_context);
         if move_picker.is_empty() {
-            return 0;
+            return -MATE + i32::from(ply);
         }
     }
 
@@ -2530,6 +2537,11 @@ fn qsearch(
     }
     if position.is_draw() {
         return 0;
+    }
+
+    if !position.has_legal_moves() {
+        pv.clear();
+        return -MATE + i32::from(ply);
     }
 
     let original_alpha = alpha;
@@ -3613,6 +3625,94 @@ mod tests {
                 global_nodes: AtomicU64::new(0),
             }),
         )
+    }
+
+    #[test]
+    fn stalemate_is_a_loss_at_root_and_inside_search() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/3R1R3/9/9/4P4/9/9/9/9/4K4 b - - 1 1").unwrap();
+        assert!(!position.is_in_check(position.side_to_move()));
+        assert!(position.legal_moves().is_empty());
+        assert_eq!(position.game_result(), RepetitionResult::Lose);
+
+        let report = searcher.search(&position, SearchLimits::default(), None);
+        assert!(report.best_move.is_none());
+        assert_eq!(report.score, -MATE);
+
+        for depth in [0, 1, 4] {
+            for (alpha, beta) in [(-INF, INF), (-100, 0), (-3000, -2999)] {
+                let mut context = test_search_context(&searcher, None);
+                let mut pv = PvLine::from_slice(&[Move::NONE]);
+                assert_eq!(
+                    negamax(
+                        &mut position,
+                        &mut context,
+                        depth,
+                        alpha,
+                        beta,
+                        1,
+                        None,
+                        true,
+                        &mut pv,
+                    ),
+                    -MATE + 1,
+                    "depth={depth} window=({alpha}, {beta})"
+                );
+                assert!(pv.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stalemate_takes_precedence_over_tt_and_stand_pat() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/3R1R3/9/9/4P4/9/9/9/9/4K4 b - - 1 1").unwrap();
+        searcher.tt_store(
+            position.key(),
+            20,
+            50,
+            Some(50),
+            Move::NONE,
+            Bound::Exact,
+            0,
+        );
+
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::from_slice(&[Move::NONE]);
+        assert_eq!(
+            negamax(
+                &mut position,
+                &mut context,
+                4,
+                -1,
+                0,
+                3,
+                None,
+                true,
+                &mut pv
+            ),
+            -MATE + 3
+        );
+        assert!(pv.is_empty());
+
+        for (alpha, beta) in [(-INF, INF), (-3000, -2999)] {
+            let mut context = test_search_context(&searcher, None);
+            let mut pv = PvLine::from_slice(&[Move::NONE]);
+            assert_eq!(
+                qsearch(
+                    &mut position,
+                    &mut context,
+                    alpha,
+                    beta,
+                    3,
+                    None,
+                    0,
+                    &mut pv
+                ),
+                -MATE + 3
+            );
+            assert!(pv.is_empty());
+        }
     }
 
     #[test]
