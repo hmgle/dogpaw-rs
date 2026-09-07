@@ -2675,7 +2675,7 @@ fn qsearch(
     alpha = alpha.max(stand_pat);
 
     let mut moves = position.generate_legal_moves_mut(true);
-    if moves.is_empty() {
+    if moves.is_empty() && checks_left == 0 {
         pv.clear();
         return stand_pat;
     }
@@ -2724,10 +2724,20 @@ fn qsearch(
         if context.should_stop() {
             break;
         }
-        if !position.see_sign_legal_capture(mv, 0) {
+        let gives_check = position.gives_check(mv);
+        let see_safe = position.see_sign_legal_capture(mv, 0);
+        if !gives_check && !see_safe {
             continue;
         }
-        position.do_move_unchecked(mv).expect("legal capture");
+        position
+            .do_move_with_check_hint(mv, gives_check)
+            .expect("legal capture");
+        // SEE can count pinned defenders against a mating capture. Confirm
+        // that there is a legal evasion before discarding a checking sacrifice.
+        if !see_safe && position.has_legal_moves() {
+            position.undo_move();
+            continue;
+        }
         context.propagate_move(position, mv);
         let mut child_pv = PvLine::new();
         let score = -qsearch(
@@ -2760,7 +2770,7 @@ fn qsearch(
     if context.should_stop() {
         return 0;
     }
-    if checks_left > 0 {
+    if checks_left > 0 && alpha < beta {
         let mut quiet_checks = position.generate_legal_quiet_checks_mut();
         order_moves(
             position,
@@ -3617,7 +3627,18 @@ mod tests {
             None,
         );
 
-        assert_ne!(report.best_move, hanging_rook);
+        assert_ne!(
+            report.best_move,
+            hanging_rook,
+            "score={} pv={}",
+            report.score,
+            report
+                .pv
+                .iter()
+                .map(|mv| mv.uci())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
 
     #[test]
@@ -3844,6 +3865,84 @@ mod tests {
         assert_eq!(report.depth, MAX_SEARCH_DEPTH);
         assert_eq!(report.best_move, forced);
         assert_eq!(report.score, MATE - 1);
+    }
+
+    #[test]
+    fn qsearch_finds_quiet_mate_without_captures() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/3R1R3/2N6/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(position.legal_captures().is_empty());
+        let stand_pat = searcher.static_eval_pair(&mut position).1;
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        assert_eq!(
+            qsearch(&mut position, &mut context, -INF, INF, 1, None, 0, &mut pv),
+            stand_pat,
+        );
+
+        let mut context = test_search_context(&searcher, None);
+        assert_eq!(
+            qsearch(&mut position, &mut context, -INF, INF, 1, None, 1, &mut pv),
+            MATE - 2,
+        );
+        assert!(matches!(pv[0].uci().as_str(), "d8e8" | "d8d9"));
+        position.do_move(pv[0]).unwrap();
+        assert!(position.is_in_check(position.side_to_move()));
+        assert_eq!(position.game_result(), RepetitionResult::Lose);
+    }
+
+    #[test]
+    fn qsearch_keeps_mating_captures_with_negative_see() {
+        let searcher = Searcher::without_default_network();
+        let mut position =
+            Position::from_fen("3pk4/3R5/2N1n4/9/4Rp3/9/9/9/9/5K3 w - - 0 1").unwrap();
+        let mate = position.parse_uci_move("d8d9").unwrap();
+        // SEE counts the pinned knight on e7, whose recapture exposes its king.
+        assert!(position.see_legal_capture(mate) < 0);
+        assert!(position.gives_check(mate));
+        position.do_move(mate).unwrap();
+        assert_eq!(position.game_result(), RepetitionResult::Lose);
+        position.undo_move();
+
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        assert_eq!(
+            qsearch(&mut position, &mut context, -INF, INF, 3, None, 0, &mut pv),
+            MATE - 4,
+        );
+        assert_eq!(pv.first(), Some(&mate));
+    }
+
+    #[test]
+    fn qsearch_stops_after_a_capture_beta_cutoff() {
+        let searcher = Searcher::without_default_network();
+        let mut position =
+            Position::from_fen("4k4/c2R1R3/2N6/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(!position.generate_legal_quiet_checks_mut().is_empty());
+        let stand_pat = searcher.static_eval_pair(&mut position).1;
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        // Keep ProbCut out of this window so the first capture alone suffices.
+        assert_eq!(
+            qsearch(
+                &mut position,
+                &mut context,
+                stand_pat - 1,
+                stand_pat + 200,
+                1,
+                None,
+                1,
+                &mut pv,
+            ),
+            MATE - 2,
+        );
+        assert_eq!(context.nodes, 2);
+        assert_eq!(context.beta_cuts, 1);
+        assert!(position.piece_at(pv[0].to()).is_some());
+        assert!(matches!(
+            searcher.tt_probe(position.key()).unwrap().bound,
+            Bound::Lower
+        ));
     }
 
     #[test]
