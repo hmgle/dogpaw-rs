@@ -1227,7 +1227,10 @@ impl Searcher {
             };
         }
 
-        let target_depth = limits.depth.unwrap_or(MAX_SEARCH_DEPTH).max(1);
+        let target_depth = limits
+            .depth
+            .unwrap_or(MAX_SEARCH_DEPTH)
+            .clamp(1, MAX_SEARCH_DEPTH);
         let mut best = SearchReport {
             best_move: root_lines[0].mv,
             ponder_move: Move::NONE,
@@ -1969,6 +1972,14 @@ fn negamax(
     let key = position.key();
     let tt_age = context.searcher.tt_age.load(AtomicOrdering::Relaxed);
     let in_check = position.is_in_check(side_to_move);
+    if ply >= MAX_SEARCH_DEPTH {
+        pv.clear();
+        return if in_check {
+            0
+        } else {
+            context.searcher.static_eval_pair(position).1
+        };
+    }
     if in_check {
         depth += 1;
     }
@@ -2547,6 +2558,14 @@ fn qsearch(
     let original_alpha = alpha;
     let key = position.key();
     let in_check = position.is_in_check(position.side_to_move());
+    if ply >= MAX_SEARCH_DEPTH {
+        pv.clear();
+        return if in_check {
+            0
+        } else {
+            context.searcher.static_eval_pair(position).1
+        };
+    }
     let tt_depth = if in_check || checks_left > 0 {
         TT_QSEARCH_CHECKS_DEPTH
     } else {
@@ -3713,6 +3732,118 @@ mod tests {
             );
             assert!(pv.is_empty());
         }
+    }
+
+    #[test]
+    fn recursive_search_stops_at_the_ply_limit() {
+        let searcher = Searcher::without_default_network();
+        let quiet_fen = "4k4/3R5/9/4P4/9/9/9/5K3/9/9 w - - 0 1";
+        let checked_fen = "4k4/4R4/9/9/9/9/9/9/9/5K3 b - - 0 1";
+        let mut quiet = Position::from_fen(quiet_fen).unwrap();
+        let quiet_eval = searcher.static_eval_pair(&mut quiet).1;
+        assert!(quiet_eval > 0);
+
+        for (fen, in_check, expected) in [(quiet_fen, false, quiet_eval), (checked_fen, true, 0)] {
+            let mut position = Position::from_fen(fen).unwrap();
+            assert_eq!(position.is_in_check(position.side_to_move()), in_check);
+            assert!(position.has_legal_moves());
+            for ply in [MAX_SEARCH_DEPTH, MAX_SEARCH_DEPTH + 1, u8::MAX] {
+                let mut context = test_search_context(&searcher, None);
+                let mut pv = PvLine::from_slice(&[Move::NONE]);
+                assert_eq!(
+                    negamax(
+                        &mut position,
+                        &mut context,
+                        4,
+                        -INF,
+                        INF,
+                        ply,
+                        None,
+                        true,
+                        &mut pv
+                    ),
+                    expected,
+                );
+                assert!(pv.is_empty());
+                assert_eq!(context.nodes, 1);
+                assert!(searcher.tt_probe(position.key()).is_none());
+
+                let mut context = test_search_context(&searcher, None);
+                let mut pv = PvLine::from_slice(&[Move::NONE]);
+                assert_eq!(
+                    qsearch(
+                        &mut position,
+                        &mut context,
+                        -INF,
+                        INF,
+                        ply,
+                        None,
+                        1,
+                        &mut pv
+                    ),
+                    expected,
+                );
+                assert!(pv.is_empty());
+                assert_eq!(context.nodes, 1);
+                assert!(searcher.tt_probe(position.key()).is_none());
+                assert_eq!(position.to_fen(), fen);
+            }
+        }
+
+        let mut trapped = Position::from_fen("4k4/3R1R3/9/9/4P4/9/9/9/9/4K4 b - - 1 1").unwrap();
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        assert_eq!(
+            negamax(
+                &mut trapped,
+                &mut context,
+                4,
+                -INF,
+                INF,
+                MAX_SEARCH_DEPTH,
+                None,
+                true,
+                &mut pv
+            ),
+            -MATE + i32::from(MAX_SEARCH_DEPTH),
+        );
+        assert_eq!(
+            qsearch(
+                &mut trapped,
+                &mut context,
+                -INF,
+                INF,
+                MAX_SEARCH_DEPTH,
+                None,
+                1,
+                &mut pv
+            ),
+            -MATE + i32::from(MAX_SEARCH_DEPTH),
+        );
+    }
+
+    #[test]
+    fn requested_depth_is_clamped_to_search_buffers() {
+        let searcher = Searcher::without_default_network();
+        let position = Position::from_fen("4k4/3R3R1/9/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        let forced = position.parse_uci_move("h8f8").unwrap();
+        let ban_moves = position
+            .legal_moves()
+            .into_iter()
+            .filter(|mv| *mv != forced)
+            .collect();
+        let report = searcher.search(
+            &position,
+            SearchLimits {
+                depth: Some(u8::MAX),
+                ban_moves,
+                ..SearchLimits::default()
+            },
+            None,
+        );
+        assert_eq!(report.depth, MAX_SEARCH_DEPTH);
+        assert_eq!(report.best_move, forced);
+        assert_eq!(report.score, MATE - 1);
     }
 
     #[test]
