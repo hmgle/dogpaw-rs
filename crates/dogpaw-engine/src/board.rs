@@ -913,8 +913,6 @@ impl Position {
 
         let target = to;
         let mut occupied = self.occupied.as_u128();
-        let mut attackers =
-            self.attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied));
         let mut side = moved.color;
         let mut moved_kind = moved.kind;
         let mut attacker_square = from;
@@ -928,8 +926,10 @@ impl Position {
 
             let attacker_bb = square_bb(attacker_square);
             occupied &= !attacker_bb;
-            attackers &= !attacker_bb;
-            attackers |= self.attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied));
+            // A cannon can lose its attack when its only screen moves away.
+            // Rebuild the set so both disappearing and revealed attacks count.
+            let attackers =
+                self.attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied));
 
             side = side.opposite();
             let side_attackers = attackers & self.occupied_by_color[side.index()] & occupied;
@@ -2197,6 +2197,51 @@ mod tests {
         let mv = position.parse_uci_move("a0a1").unwrap();
         assert!(position.see(mv) < 0);
         assert!(!position.see_sign(mv, 0));
+    }
+
+    #[test]
+    fn see_handles_changing_cannon_screens() {
+        for (fen, expected, recapture) in [
+            ("5k3/9/9/9/9/4p4/9/4R4/9/3Kc4 w - - 0 1", 100, None),
+            (
+                "5k3/9/9/9/9/4p4/9/4R4/4p4/3Kc4 w - - 0 1",
+                -1100,
+                Some("e0e4"),
+            ),
+        ] {
+            let mut position = Position::from_fen(fen).unwrap();
+            let mv = position.parse_uci_move("e2e4").unwrap();
+            let score = position.see_legal_capture(mv);
+            let non_losing = position.see_sign_legal_capture(mv, 0);
+
+            position.do_move(mv).unwrap();
+            let replies = position
+                .legal_captures()
+                .into_iter()
+                .filter(|reply| reply.to() == mv.to())
+                .map(Move::uci)
+                .collect::<Vec<_>>();
+            assert_eq!(replies, recapture.into_iter().collect::<Vec<_>>(), "{fen}");
+            assert_eq!(score, expected, "{fen}");
+            assert_eq!(non_losing, expected >= 0, "{fen}");
+        }
+    }
+
+    #[test]
+    fn see_reveals_knight_when_its_leg_moves() {
+        let mut position = Position::from_fen("4k4/9/9/9/9/9/9/9/4p4/2nA1K3 w - - 0 1").unwrap();
+        let mv = position.parse_uci_move("d0e1").unwrap();
+        assert_eq!(position.see_legal_capture(mv), -100);
+        assert!(!position.see_sign_legal_capture(mv, 0));
+
+        position.do_move(mv).unwrap();
+        let replies = position
+            .legal_captures()
+            .into_iter()
+            .filter(|reply| reply.to() == mv.to())
+            .map(Move::uci)
+            .collect::<Vec<_>>();
+        assert_eq!(replies, ["c0e1"]);
     }
 
     #[test]
