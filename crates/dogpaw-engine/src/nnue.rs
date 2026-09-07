@@ -85,6 +85,13 @@ pub struct NnueTrace {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NnueEvaluation {
+    pub(crate) bucket: usize,
+    pub(crate) psqt: i32,
+    pub(crate) positional: i32,
+}
+
 #[derive(Debug, Clone)]
 struct FeatureTransformer {
     biases: Vec<i16>,
@@ -212,6 +219,38 @@ impl NnueNetwork {
     }
 
     pub fn evaluate(&self, position: &mut Position) -> Result<(i32, NnueTrace), NnueError> {
+        let evaluation = self.evaluate_value(position)?;
+        let raw = evaluation.psqt + evaluation.positional;
+        let score = raw / NNUE_OUTPUT_SCALE;
+        let white_perspective = if position.side_to_move() == Color::White {
+            score
+        } else {
+            -score
+        };
+
+        Ok((
+            score,
+            NnueTrace {
+                bucket: evaluation.bucket,
+                psqt: evaluation.psqt,
+                positional: evaluation.positional,
+                raw,
+                white_perspective,
+                final_score: score,
+                output_scale: NNUE_OUTPUT_SCALE,
+                weight_scale_bits: NNUE_WEIGHT_SCALE_BITS,
+                file: self.loaded_file.clone(),
+                description: self.description.clone(),
+            },
+        ))
+    }
+
+    // Let score-only callers eliminate the intermediate evaluation result.
+    #[inline(always)]
+    pub(crate) fn evaluate_value(
+        &self,
+        position: &mut Position,
+    ) -> Result<NnueEvaluation, NnueError> {
         if position.piece_counts()[Color::White.index()][PieceKind::King.index()] != 1
             || position.piece_counts()[Color::Black.index()][PieceKind::King.index()] != 1
         {
@@ -263,29 +302,11 @@ impl NnueNetwork {
         clipped_relu(&hidden2_raw, &mut hidden2);
 
         let positional = affine_forward_scalar(&hidden2, &layer.output);
-        let raw = psqt + positional;
-        let score = raw / NNUE_OUTPUT_SCALE;
-        let white_perspective = if position.side_to_move() == Color::White {
-            score
-        } else {
-            -score
-        };
-
-        Ok((
-            score,
-            NnueTrace {
-                bucket,
-                psqt,
-                positional,
-                raw,
-                white_perspective,
-                final_score: score,
-                output_scale: NNUE_OUTPUT_SCALE,
-                weight_scale_bits: NNUE_WEIGHT_SCALE_BITS,
-                file: self.loaded_file.clone(),
-                description: self.description.clone(),
-            },
-        ))
+        Ok(NnueEvaluation {
+            bucket,
+            psqt,
+            positional,
+        })
     }
 
     pub(crate) fn propagate_from_parent(
@@ -378,6 +399,11 @@ impl NnueNetwork {
     }
 
     fn ensure_state(&self, position: &mut Position) {
+        if position.nnue_state().network_id == self.id
+            && position.nnue_state().computed == [true; 2]
+        {
+            return;
+        }
         if position.nnue_state().network_id != self.id {
             let mut state = NnueAccumulatorState {
                 network_id: self.id,

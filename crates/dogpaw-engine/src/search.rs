@@ -1127,7 +1127,7 @@ impl Searcher {
 
     pub fn evaluate(&self, position: &mut Position) -> EvalDetails {
         match self.evaluate_score(position) {
-            Ok((score, _)) => EvalDetails {
+            Ok(score) => EvalDetails {
                 side_to_move: position.side_to_move(),
                 white_perspective: if position.side_to_move() == Color::White {
                     score
@@ -1150,7 +1150,21 @@ impl Searcher {
         &self,
         position: &mut Position,
     ) -> Result<(EvalDetails, NnueTrace), NnueError> {
-        let (score, trace) = self.evaluate_score(position)?;
+        let nnue = self
+            .nnue
+            .as_ref()
+            .ok_or_else(|| NnueError::Io("no nnue network is loaded".to_string()))?;
+        let (_, mut trace) = nnue.evaluate(position)?;
+        let score = adjust_nnue_score(
+            position,
+            adjusted_nnue_raw(position, trace.psqt, trace.positional) / 16,
+        );
+        trace.final_score = score;
+        trace.white_perspective = if position.side_to_move() == Color::White {
+            score
+        } else {
+            -score
+        };
         Ok((
             EvalDetails {
                 side_to_move: position.side_to_move(),
@@ -1580,19 +1594,14 @@ impl Searcher {
         best
     }
 
-    fn evaluate_score(&self, position: &mut Position) -> Result<(i32, NnueTrace), NnueError> {
+    fn evaluate_score(&self, position: &mut Position) -> Result<i32, NnueError> {
         match &self.nnue {
             Some(nnue) => {
-                let (_score, mut trace) = nnue.evaluate(position)?;
-                let adjusted =
-                    adjust_nnue_score(position, adjusted_nnue_raw(position, &trace) / 16);
-                trace.final_score = adjusted;
-                trace.white_perspective = if position.side_to_move() == Color::White {
-                    adjusted
-                } else {
-                    -adjusted
-                };
-                Ok((adjusted, trace))
+                let evaluation = nnue.evaluate_value(position)?;
+                Ok(adjust_nnue_score(
+                    position,
+                    adjusted_nnue_raw(position, evaluation.psqt, evaluation.positional) / 16,
+                ))
             }
             None => Err(NnueError::Io("no nnue network is loaded".to_string())),
         }
@@ -1919,7 +1928,6 @@ impl Searcher {
     fn static_eval_pair(&self, position: &mut Position) -> (i32, i32) {
         let raw = self
             .evaluate_score(position)
-            .map(|(score, _)| score)
             .unwrap_or_else(|_| material_eval(position));
         (raw, self.corrected_static_eval(position, raw))
     }
@@ -3061,7 +3069,7 @@ fn piece_value(kind: PieceKind) -> i32 {
     }
 }
 
-fn adjusted_nnue_raw(position: &Position, trace: &NnueTrace) -> i32 {
+fn adjusted_nnue_raw(position: &Position, psqt: i32, positional: i32) -> i32 {
     let delta = (non_pawn_material_for(position, Color::White)
         - non_pawn_material_for(position, Color::Black))
     .abs();
@@ -3072,7 +3080,7 @@ fn adjusted_nnue_raw(position: &Position, trace: &NnueTrace) -> i32 {
     };
     let material_weight = 128 - entertainment;
     let positional_weight = 128 + entertainment;
-    (material_weight * trace.psqt + positional_weight * trace.positional) / 128
+    (material_weight * psqt + positional_weight * positional) / 128
 }
 
 fn adjust_nnue_score(position: &Position, score: i32) -> i32 {
@@ -3382,6 +3390,40 @@ mod tests {
     use super::*;
     use crate::board::STARTPOS_FEN;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn evaluation_preserves_baseline_scores_across_null_moves() {
+        let searcher = Searcher::new().unwrap();
+        // Scores captured from 75a7e20 with the default NNUE network.
+        for (fen, white_score, black_score) in [
+            (STARTPOS_FEN, 172, 172),
+            (
+                "2bakab2/4n4/3c1r3/p1p1p1p1p/2n6/3R5/P1P1P1P1P/2N1C4/4A4/2BAK4 w - - 0 1",
+                -1692,
+                1971,
+            ),
+            ("4k4/3R5/9/4P4/9/9/9/5K3/9/9 w - - 0 1", 3131, -2872),
+        ] {
+            let mut position = Position::from_fen(fen).unwrap();
+            for (expected, white_perspective) in
+                [(white_score, white_score), (black_score, -black_score)]
+            {
+                let details = searcher.evaluate(&mut position);
+                assert_eq!(details.final_score, expected, "fen={}", position.to_fen());
+                assert_eq!(details.white_perspective, white_perspective);
+                assert!(details.error.is_none());
+                let (details, trace) = searcher.evaluate_trace(&mut position).unwrap();
+                assert_eq!(details.final_score, expected);
+                assert_eq!(trace.final_score, expected);
+                assert_eq!(trace.white_perspective, white_perspective);
+                position.do_null_move();
+            }
+            assert!(position.undo_null_move());
+            assert!(position.undo_null_move());
+            assert_eq!(position.to_fen(), fen);
+            assert_eq!(searcher.evaluate(&mut position).final_score, white_score);
+        }
+    }
 
     #[test]
     fn search_finds_legal_move() {
