@@ -2022,6 +2022,7 @@ fn negamax(
             prev_move,
             quiescence_checks_left(ply),
             pv,
+            true,
         );
     }
 
@@ -2055,6 +2056,7 @@ fn negamax(
                         prev_move,
                         quiescence_checks_left(ply),
                         pv,
+                        true,
                     );
                 }
                 let q_score = qsearch(
@@ -2066,6 +2068,7 @@ fn negamax(
                     prev_move,
                     quiescence_checks_left(ply),
                     pv,
+                    true,
                 );
                 if q_score < alpha {
                     return q_score;
@@ -2214,6 +2217,7 @@ fn negamax(
                     Some(mv),
                     0,
                     &mut child_pv,
+                    false,
                 );
                 if score >= probcut_beta && !context.should_stop() {
                     child_pv.clear();
@@ -2530,6 +2534,9 @@ fn negamax(
     best_score
 }
 
+// `terminal_checked` marks calls on a position whose repetition, 120-move
+// draw, and stalemate outcomes the caller already resolved at this ply,
+// such as depth exhaustion and razoring handoffs from negamax.
 fn qsearch(
     position: &mut Position,
     context: &mut SearchContext,
@@ -2539,26 +2546,29 @@ fn qsearch(
     prev_move: Option<Move>,
     checks_left: u8,
     pv: &mut PvLine,
+    terminal_checked: bool,
 ) -> i32 {
     context.visit_qnode(ply);
     if context.should_stop() {
         return 0;
     }
-    if let Some(result) = position.repetition_outcome(ply as usize) {
-        match result {
-            RepetitionResult::Win => return MATE - ply as i32,
-            RepetitionResult::Lose => return -MATE + ply as i32,
-            RepetitionResult::Draw => return 0,
-            RepetitionResult::None => {}
+    if !terminal_checked {
+        if let Some(result) = position.repetition_outcome(ply as usize) {
+            match result {
+                RepetitionResult::Win => return MATE - ply as i32,
+                RepetitionResult::Lose => return -MATE + ply as i32,
+                RepetitionResult::Draw => return 0,
+                RepetitionResult::None => {}
+            }
         }
-    }
-    if position.is_draw() {
-        return 0;
-    }
+        if position.is_draw() {
+            return 0;
+        }
 
-    if !position.has_legal_moves() {
-        pv.clear();
-        return -MATE + i32::from(ply);
+        if !position.has_legal_moves() {
+            pv.clear();
+            return -MATE + i32::from(ply);
+        }
     }
 
     let original_alpha = alpha;
@@ -2622,6 +2632,7 @@ fn qsearch(
                 Some(mv),
                 checks_left.saturating_sub(1),
                 &mut child_pv,
+                false,
             );
             position.undo_move();
             if context.should_stop() {
@@ -2681,6 +2692,8 @@ fn qsearch(
     alpha = alpha.max(stand_pat);
 
     let mut moves = position.generate_legal_moves_mut(true);
+    // Stalemate was already ruled out at entry, so empty captures here mean
+    // only quiet moves remain; they are unsearchable without check budget.
     if moves.is_empty() && checks_left == 0 {
         pv.clear();
         return stand_pat;
@@ -2704,6 +2717,7 @@ fn qsearch(
                 Some(mv),
                 checks_left.saturating_sub(1),
                 &mut child_pv,
+                false,
             );
             position.undo_move();
             if score >= beta + 110 {
@@ -2755,6 +2769,7 @@ fn qsearch(
             Some(mv),
             checks_left.saturating_sub(1),
             &mut child_pv,
+            false,
         );
         position.undo_move();
         if context.should_stop() {
@@ -2807,6 +2822,7 @@ fn qsearch(
                 Some(mv),
                 0,
                 &mut child_pv,
+                false,
             );
             position.undo_move();
             if context.should_stop() {
@@ -3793,7 +3809,8 @@ mod tests {
                     3,
                     None,
                     0,
-                    &mut pv
+                    &mut pv,
+                    false,
                 ),
                 -MATE + 3
             );
@@ -3846,7 +3863,8 @@ mod tests {
                         ply,
                         None,
                         1,
-                        &mut pv
+                        &mut pv,
+                        false,
                     ),
                     expected,
                 );
@@ -3883,7 +3901,8 @@ mod tests {
                 MAX_SEARCH_DEPTH,
                 None,
                 1,
-                &mut pv
+                &mut pv,
+                false,
             ),
             -MATE + i32::from(MAX_SEARCH_DEPTH),
         );
@@ -3922,13 +3941,33 @@ mod tests {
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
         assert_eq!(
-            qsearch(&mut position, &mut context, -INF, INF, 1, None, 0, &mut pv),
+            qsearch(
+                &mut position,
+                &mut context,
+                -INF,
+                INF,
+                1,
+                None,
+                0,
+                &mut pv,
+                false,
+            ),
             stand_pat,
         );
 
         let mut context = test_search_context(&searcher, None);
         assert_eq!(
-            qsearch(&mut position, &mut context, -INF, INF, 1, None, 1, &mut pv),
+            qsearch(
+                &mut position,
+                &mut context,
+                -INF,
+                INF,
+                1,
+                None,
+                1,
+                &mut pv,
+                false,
+            ),
             MATE - 2,
         );
         assert!(matches!(pv[0].uci().as_str(), "d8e8" | "d8d9"));
@@ -3953,7 +3992,17 @@ mod tests {
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
         assert_eq!(
-            qsearch(&mut position, &mut context, -INF, INF, 3, None, 0, &mut pv),
+            qsearch(
+                &mut position,
+                &mut context,
+                -INF,
+                INF,
+                3,
+                None,
+                0,
+                &mut pv,
+                false,
+            ),
             MATE - 4,
         );
         assert_eq!(pv.first(), Some(&mate));
@@ -3979,6 +4028,7 @@ mod tests {
                 None,
                 1,
                 &mut pv,
+                false,
             ),
             MATE - 2,
         );
@@ -4034,6 +4084,7 @@ mod tests {
             None,
             0,
             &mut pv,
+            false,
         );
         assert!(
             entry.is_none(),

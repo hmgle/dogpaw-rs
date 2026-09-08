@@ -11,6 +11,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Skip the repetition, draw, and stalemate checks when negamax hands the
+  same position to quiescence at depth exhaustion or razoring.
 - Compose NNUE material blending, output scaling, and drawdown adjustment
   in one shared helper used by both search and trace evaluation.
 - Recompute SEE attackers after each exchange so disappearing cannon
