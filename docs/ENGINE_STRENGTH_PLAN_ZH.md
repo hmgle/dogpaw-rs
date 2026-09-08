@@ -151,10 +151,21 @@ seed=1，打乱 `openings/strength-small.txt` 并交换颜色，每局清空 Has
 
 ### 本地复现与产物
 
-本轮二进制、探针脚本和原始 JSON 保留在被 Git 忽略的
-`local/strength-update.NrFOuS/`。关键文件为 `nnue-validation.json`、
-`validate_nnue.py`、二进制校验记录 `validation-manifest.json`，以及对局目录
-`match/`（`report.md`、`report.json`、`games.jsonl`、`manifest.json`）；较早的
+行为等价验证方法论已收敛为版本管理的 `tools/validate_equivalence.py`：
+给定两个引擎二进制，运行固定深度等价套件（搜索套件、基准局面、带完整
+历史的悬车局面），断言分数、最佳着法、PV、节点数、depth 和 seldepth
+完全一致，随后输出固定时间 NPS 与独立评估吞吐对照：
+
+```bash
+cargo build -p dogpaw-ucci --release
+uv run python tools/validate_equivalence.py \
+  --before <改动前引擎二进制> --after target/release/dogpaw-ucci
+```
+
+本轮验证使用的原始脚本与 JSON 产物保留在被 Git 忽略的
+`local/strength-update.NrFOuS/`（`nnue-validation.json`、二进制校验记录
+`validation-manifest.json`，以及对局目录 `match/` 的 `report.md`、
+`report.json`、`games.jsonl`、`manifest.json`）；较早的
 `nnue-initial-validation.json` 属于被替换的性能实验，不用于本报告结论。
 
 同一工作区可复现最终短对局：
