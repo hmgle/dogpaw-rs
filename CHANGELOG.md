@@ -2,21 +2,8 @@
 
 All notable changes to this project are documented in this file.
 
-## [0.2.0] - 2026-09-05
+## [0.2.1] - 2026-09-08
 
-- Strengthen selective search: precomputed late move reduction table with the direct reduction formula, tightened LMR and quiescence hot paths, and conservative singular extensions.
-- Improve tactical move ordering and drop the misleading check bonus so history and transposition-table scores stay trustworthy.
-- Fix parallel root search result retention, cover partial parallel root search, and guard MultiPV reports against move drift.
-- Add `scripts/compare_main.sh` for one-command A/B testing of the working tree against `main`; measured at +83 Elo over 0.1.1 across 38 games (score 0.618, LOS 95.9%).
-
-## [Unreleased]
-
-- Check in `tools/validate_equivalence.py` so behavior-preserving changes
-  gate on fixed-depth equivalence from a fresh checkout.
-- Skip the repetition, draw, and stalemate checks when negamax hands the
-  same position to quiescence at depth exhaustion or razoring.
-- Compose NNUE material blending, output scaling, and drawdown adjustment
-  in one shared helper used by both search and trace evaluation.
 - Recompute SEE attackers after each exchange so disappearing cannon
   screens do not turn safe captures into apparent material losses.
 - Recognize Xiangqi stalemate before transposition-table and static-score
@@ -34,6 +21,21 @@ All notable changes to this project are documented in this file.
 - Reuse one prepared search root per parallel worker and share the seeded
   root across iterative deepening and aspiration retries instead of
   recloning and re-preparing it for every candidate move.
+- Compose NNUE material blending, output scaling, and drawdown adjustment
+  in one shared helper used by both search and trace evaluation.
+- Skip the repetition, draw, and stalemate checks when negamax hands the
+  same position to quiescence at depth exhaustion or razoring.
+- Check in `tools/validate_equivalence.py` so behavior-preserving changes
+  gate on fixed-depth equivalence from a fresh checkout.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-09-05
+
+- Strengthen selective search: precomputed late move reduction table with the direct reduction formula, tightened LMR and quiescence hot paths, and conservative singular extensions.
+- Improve tactical move ordering and drop the misleading check bonus so history and transposition-table scores stay trustworthy.
+- Fix parallel root search result retention, cover partial parallel root search, and guard MultiPV reports against move drift.
+- Add `scripts/compare_main.sh` for one-command A/B testing of the working tree against `main`; measured at +83 Elo over 0.1.1 across 38 games (score 0.618, LOS 95.9%).
 
 ## [0.1.1] - 2026-07-12
 
@@ -49,7 +51,8 @@ All notable changes to this project are documented in this file.
 - Improve the search hot path, transposition-table access, and quiescence capture ordering.
 - Add automated, checksum-protected release packages for Linux, Windows, and macOS.
 
-[Unreleased]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hmgle/dogpaw-rs/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/hmgle/dogpaw-rs/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/hmgle/dogpaw-rs/releases/tag/v0.1.0
