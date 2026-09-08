@@ -11,6 +11,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Compose NNUE material blending, output scaling, and drawdown adjustment
+  in one shared helper used by both search and trace evaluation.
 - Recompute SEE attackers after each exchange so disappearing cannon
   screens do not turn safe captures into apparent material losses.
 - Recognize Xiangqi stalemate before transposition-table and static-score

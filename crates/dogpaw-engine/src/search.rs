@@ -1155,10 +1155,7 @@ impl Searcher {
             .as_ref()
             .ok_or_else(|| NnueError::Io("no nnue network is loaded".to_string()))?;
         let (_, mut trace) = nnue.evaluate(position)?;
-        let score = adjust_nnue_score(
-            position,
-            adjusted_nnue_raw(position, trace.psqt, trace.positional) / 16,
-        );
+        let score = nnue_adjusted_score(position, trace.psqt, trace.positional);
         trace.final_score = score;
         trace.white_perspective = if position.side_to_move() == Color::White {
             score
@@ -1598,9 +1595,10 @@ impl Searcher {
         match &self.nnue {
             Some(nnue) => {
                 let evaluation = nnue.evaluate_value(position)?;
-                Ok(adjust_nnue_score(
+                Ok(nnue_adjusted_score(
                     position,
-                    adjusted_nnue_raw(position, evaluation.psqt, evaluation.positional) / 16,
+                    evaluation.psqt,
+                    evaluation.positional,
                 ))
             }
             None => Err(NnueError::Io("no nnue network is loaded".to_string())),
@@ -3087,6 +3085,12 @@ fn adjust_nnue_score(position: &Position, score: i32) -> i32 {
     let scale =
         903 + 32 * piece_count(position, PieceKind::Pawn) + 32 * non_pawn_material(position) / 1024;
     score * scale / 1024
+}
+
+// Both evaluation paths must share this exact composition so score-only
+// search and diagnostic traces never drift apart.
+fn nnue_adjusted_score(position: &Position, psqt: i32, positional: i32) -> i32 {
+    adjust_nnue_score(position, adjusted_nnue_raw(position, psqt, positional) / 16)
 }
 
 fn non_pawn_material(position: &Position) -> i32 {
