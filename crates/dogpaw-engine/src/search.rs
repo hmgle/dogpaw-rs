@@ -36,6 +36,7 @@ const ENABLE_SINGULAR_EXTENSION: bool = true;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const QSEARCH_CHECK_BUDGET: u8 = 1;
+const QSEARCH_MAX_QUIET_CHECKS: usize = 8;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
@@ -879,6 +880,8 @@ struct SearchContext {
     singular_verification: bool,
     #[cfg(test)]
     singular_extensions: u64,
+    #[cfg(test)]
+    quiet_checks_searched: usize,
 }
 
 impl SearchContext {
@@ -897,6 +900,8 @@ impl SearchContext {
             singular_verification: false,
             #[cfg(test)]
             singular_extensions: 0,
+            #[cfg(test)]
+            quiet_checks_searched: 0,
         }
     }
 
@@ -2836,7 +2841,14 @@ fn qsearch(
             ply,
             prev_move,
         );
-        for mv in quiet_checks {
+        for (index, mv) in quiet_checks.into_iter().enumerate() {
+            if index >= QSEARCH_MAX_QUIET_CHECKS {
+                break;
+            }
+            #[cfg(test)]
+            {
+                context.quiet_checks_searched += 1;
+            }
             if context.should_stop() {
                 break;
             }
@@ -4006,6 +4018,28 @@ mod tests {
             assert_eq!(score, MATE - i32::from(ply) - 1, "ply={ply}");
             assert!(!pv.is_empty());
         }
+    }
+
+    #[test]
+    fn qsearch_limits_quiet_check_candidates() {
+        let searcher = Searcher::without_default_network();
+        let mut position =
+            Position::from_fen("4k4/5C3/4N4/C8/9/6R2/9/4R1N2/9/5K3 w - - 0 1").unwrap();
+        assert!(position.generate_legal_quiet_checks_mut().len() > QSEARCH_MAX_QUIET_CHECKS);
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        let _ = qsearch(
+            &mut position,
+            &mut context,
+            -INF,
+            INF,
+            8,
+            None,
+            1,
+            &mut pv,
+            false,
+        );
+        assert!(context.quiet_checks_searched <= QSEARCH_MAX_QUIET_CHECKS);
     }
 
     #[test]
