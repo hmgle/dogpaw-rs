@@ -35,6 +35,7 @@ const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
 const ENABLE_SINGULAR_EXTENSION: bool = true;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
+const QSEARCH_CHECK_BUDGET: u8 = 1;
 const NNUE_ENTERTAINMENT_NPM_DELTA: i32 = 44;
 const MAX_SEARCH_DEPTH: u8 = (MAX_KILLER_PLY - 1) as u8;
 const NODE_FLUSH_INTERVAL: u64 = 1_024;
@@ -2037,7 +2038,7 @@ fn negamax(
             beta,
             ply,
             prev_move,
-            quiescence_checks_left(ply),
+            QSEARCH_CHECK_BUDGET,
             pv,
             true,
         );
@@ -2071,7 +2072,7 @@ fn negamax(
                         beta,
                         ply,
                         prev_move,
-                        quiescence_checks_left(ply),
+                        QSEARCH_CHECK_BUDGET,
                         pv,
                         true,
                     );
@@ -2083,7 +2084,7 @@ fn negamax(
                     beta,
                     ply,
                     prev_move,
-                    quiescence_checks_left(ply),
+                    QSEARCH_CHECK_BUDGET,
                     pv,
                     true,
                 );
@@ -2832,10 +2833,7 @@ fn qsearch(
             ply,
             prev_move,
         );
-        for (searched, mv) in quiet_checks.into_iter().enumerate() {
-            if searched >= 4 {
-                break;
-            }
+        for mv in quiet_checks {
             if context.should_stop() {
                 break;
             }
@@ -3322,10 +3320,6 @@ fn singular_extension(
     }
     context.singular_verification = previous_verification;
     singular
-}
-
-fn quiescence_checks_left(ply: u8) -> u8 {
-    if ply <= 2 { 1 } else { 0 }
 }
 
 fn sort_root_lines(lines: &mut [RootLine]) {
@@ -3965,6 +3959,65 @@ mod tests {
         assert_eq!(report.depth, MAX_SEARCH_DEPTH);
         assert_eq!(report.best_move, forced);
         assert_eq!(report.score, MATE - 1);
+    }
+
+    #[test]
+    fn qsearch_check_budget_starts_at_deep_leaves() {
+        for ply in [1, 3, 8] {
+            let searcher = Searcher::without_default_network();
+            let mut position =
+                Position::from_fen("4k4/3R1R3/2N6/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+            let mut context = test_search_context(&searcher, None);
+            let mut pv = PvLine::new();
+            let score = negamax(
+                &mut position,
+                &mut context,
+                0,
+                -INF,
+                INF,
+                ply,
+                None,
+                true,
+                &mut pv,
+            );
+            assert_eq!(score, MATE - i32::from(ply) - 1, "ply={ply}");
+            assert!(!pv.is_empty());
+        }
+    }
+
+    #[test]
+    fn qsearch_does_not_truncate_quiet_checks_by_history_order() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/1R7/9/3N5/9/5R3/9/9/9/5K3 w - - 0 1").unwrap();
+        let checks = position.generate_legal_quiet_checks_mut();
+        let mut nonmates = 0;
+        for mv in checks {
+            position.do_move(mv).unwrap();
+            let mate = !position.has_legal_moves();
+            position.undo_move();
+            if !mate {
+                nonmates += 1;
+                searcher.heuristics.lock().history[history_index(position.side_to_move(), mv)] =
+                    MAX_HISTORY;
+            }
+        }
+        assert!(nonmates >= 4, "fixture needs four checks ahead of mate");
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        assert_eq!(
+            qsearch(
+                &mut position,
+                &mut context,
+                -INF,
+                INF,
+                8,
+                None,
+                1,
+                &mut pv,
+                false
+            ),
+            MATE - 9
+        );
     }
 
     #[test]
