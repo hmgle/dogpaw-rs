@@ -2316,8 +2316,10 @@ fn negamax(
         }
     }
 
-    let mut searched_count = 0;
-    let mut quiet_count = 0;
+    // `searched_count` is the number of moves that reached a child search;
+    // `quiet_count` counts quiet candidates seen by LMP, including skipped ones.
+    let mut searched_count: usize = 0;
+    let mut quiet_count: usize = 0;
     while let Some((_, entry)) = move_picker.next(position, context, &order_context) {
         if context.should_stop() {
             break;
@@ -3165,7 +3167,9 @@ fn non_pawn_material_for(position: &Position, side: Color) -> i32 {
 fn null_move_material_ok(position: &Position) -> bool {
     // Zugzwang is common in sparse Xiangqi endings; require enough pawn or
     // non-pawn material before assuming a pass is useful.
-    piece_count(position, PieceKind::Pawn) >= 2 || non_pawn_material(position) >= 1_800
+    let side = position.side_to_move();
+    let pawns = position.piece_counts()[side.index()][PieceKind::Pawn.index()];
+    pawns >= 2 || non_pawn_material_for(position, side) >= 1_800
 }
 
 fn piece_count(position: &Position, kind: PieceKind) -> i32 {
@@ -3974,6 +3978,8 @@ mod tests {
         assert!(!null_move_material_ok(&pawn_end));
         let rook_end = Position::from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 w - - 0 1").unwrap();
         assert!(!null_move_material_ok(&rook_end));
+        let asymmetric = Position::from_fen("4k4/4p4/4p4/9/9/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&asymmetric));
         let rich = Position::default();
         assert!(null_move_material_ok(&rich));
     }
