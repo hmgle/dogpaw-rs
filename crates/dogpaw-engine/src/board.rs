@@ -953,7 +953,8 @@ impl Position {
 
             side = side.opposite();
             let side_attackers = attackers & self.occupied_by_color[side.index()] & occupied;
-            let Some((next_kind, next_square)) = self.least_valuable_attacker(side_attackers)
+            let Some((next_kind, next_square)) =
+                self.least_valuable_legal_attacker(side_attackers, side, target, occupied)
             else {
                 break;
             };
@@ -1678,7 +1679,13 @@ impl Position {
         attackers
     }
 
-    fn least_valuable_attacker(&self, attackers: PieceBitboard) -> Option<(PieceKind, Square)> {
+    fn least_valuable_legal_attacker(
+        &self,
+        attackers: PieceBitboard,
+        side: Color,
+        target: Square,
+        occupied: PieceBitboard,
+    ) -> Option<(PieceKind, Square)> {
         const ORDER: [PieceKind; 7] = [
             PieceKind::Pawn,
             PieceKind::Advisor,
@@ -1690,11 +1697,30 @@ impl Position {
         ];
 
         for kind in ORDER {
-            let pieces = attackers
+            let mut pieces = attackers
                 & (self.piece_bitboard(Color::White, kind)
                     | self.piece_bitboard(Color::Black, kind));
-            if pieces != 0 {
-                return Some((kind, Square::from_index(pieces.trailing_zeros() as u8)));
+            while pieces != 0 {
+                let from = Square::from_index(pieces.trailing_zeros() as u8);
+                pieces &= pieces - 1;
+                let remaining = occupied & !square_bb(from);
+                let after = attacks::Bitboard::from_u128(remaining);
+                let king = if kind == PieceKind::King {
+                    target
+                } else {
+                    self.king_sq[side.index()]
+                };
+                // The target now holds our recapturer, not its original piece.
+                // All other surviving pieces retain their original squares.
+                let enemies = self.occupied_by_color[side.opposite().index()]
+                    & remaining
+                    & !square_bb(target);
+                let attacks = self.attackers_to_bitboard(king, after)
+                    | (attacks::rook_attacks(king, after).as_u128()
+                        & self.piece_bitboard(side.opposite(), PieceKind::King));
+                if attacks & enemies == 0 {
+                    return Some((kind, from));
+                }
             }
         }
         None
@@ -2220,6 +2246,67 @@ mod tests {
         assert!(position.is_repetition());
         assert_ne!(position.repetition_result(), RepetitionResult::Lose);
         assert_eq!(position.repetition_outcome(0), None);
+    }
+
+    #[test]
+    fn see_recapture_legality_matches_make_unmake() {
+        let mut position = Position::default();
+        let mut checked = 0;
+        for turn in 0..64 {
+            for capture in position.legal_captures() {
+                let target = capture.to();
+                let mut trial = position.clone();
+                trial.do_move(capture).unwrap();
+                let mut occupied = position.occupied.as_u128() & !square_bb(capture.from());
+                loop {
+                    let side = trial.side_to_move;
+                    let candidates = position
+                        .attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied))
+                        & position.occupied_by_color[side.index()]
+                        & occupied;
+                    let chosen =
+                        position.least_valuable_legal_attacker(candidates, side, target, occupied);
+                    let legal = trial
+                        .legal_captures()
+                        .into_iter()
+                        .filter(|mv| mv.to() == target)
+                        .collect::<Vec<_>>();
+                    checked += 1;
+                    let Some((_, from)) = chosen else {
+                        assert!(
+                            legal.is_empty(),
+                            "{} target={}",
+                            trial.to_fen(),
+                            target.coord()
+                        );
+                        break;
+                    };
+                    let mv = Move::new(from, target);
+                    assert!(legal.contains(&mv), "{} move={}", trial.to_fen(), mv.uci());
+                    trial.do_move(mv).unwrap();
+                    occupied &= !square_bb(from);
+                }
+            }
+            let moves = position.legal_moves();
+            if moves.is_empty() {
+                break;
+            }
+            position
+                .do_move(moves[(turn * 37 + 11) % moves.len()])
+                .unwrap();
+        }
+        assert!(checked > 100);
+    }
+
+    #[test]
+    fn see_excludes_pinned_recaptures() {
+        let mut position =
+            Position::from_fen("4k4/2pR5/c1b1n4/3P5/4R4/9/9/9/9/3K5 w - - 0 1").unwrap();
+        let mv = position.parse_uci_move("d8c8").unwrap();
+        position.do_move(mv).unwrap();
+        assert!(position.parse_uci_move("e7c8").is_err());
+        position.undo_move();
+        assert_eq!(position.see_legal_capture(mv), 100);
     }
 
     #[test]

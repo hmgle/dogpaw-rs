@@ -3933,6 +3933,29 @@ mod tests {
     }
 
     #[test]
+    fn qsearch_wins_pawn_defended_by_pinned_knight() {
+        let searcher = Searcher::without_default_network();
+        let mut position =
+            Position::from_fen("4k4/2pR5/c1b1n4/3P5/4R4/9/9/9/9/3K5 w - - 0 1").unwrap();
+        let stand_pat = searcher.static_eval_pair(&mut position).1;
+        let mut context = test_search_context(&searcher, None);
+        let mut pv = PvLine::new();
+        let score = qsearch(
+            &mut position,
+            &mut context,
+            -INF,
+            INF,
+            3,
+            None,
+            0,
+            &mut pv,
+            false,
+        );
+        assert_eq!(score, stand_pat + piece_value(PieceKind::Pawn));
+        assert_eq!(pv.first().map(|mv| mv.uci()).as_deref(), Some("d8c8"));
+    }
+
+    #[test]
     fn qsearch_finds_quiet_mate_without_captures() {
         let searcher = Searcher::without_default_network();
         let mut position = Position::from_fen("4k4/3R1R3/2N6/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
@@ -3977,13 +4000,13 @@ mod tests {
     }
 
     #[test]
-    fn qsearch_keeps_mating_captures_with_negative_see() {
+    fn qsearch_keeps_mating_capture_with_pinned_defender() {
         let searcher = Searcher::without_default_network();
         let mut position =
             Position::from_fen("3pk4/3R5/2N1n4/9/4Rp3/9/9/9/9/5K3 w - - 0 1").unwrap();
         let mate = position.parse_uci_move("d8d9").unwrap();
-        // SEE counts the pinned knight on e7, whose recapture exposes its king.
-        assert!(position.see_legal_capture(mate) < 0);
+        // The knight on e7 cannot recapture without exposing its king.
+        assert!(position.see_legal_capture(mate) >= 0);
         assert!(position.gives_check(mate));
         position.do_move(mate).unwrap();
         assert_eq!(position.game_result(), RepetitionResult::Lose);
