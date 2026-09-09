@@ -601,12 +601,14 @@ struct MoveEntry {
     gives_check: bool,
     quiet_score: i32,
     capture_score: i32,
+    see_score: i32,
     special_quiet: bool,
     order_score: i32,
 }
 
 struct MainMovePicker {
     moves: SmallVec<[MoveEntry; 128]>,
+    bad_captures: SmallVec<[MoveEntry; 32]>,
     tt_move: Move,
     quiets_generated: bool,
     index: usize,
@@ -622,6 +624,7 @@ impl MainMovePicker {
     ) -> Self {
         let mut picker = Self {
             moves: SmallVec::new(),
+            bad_captures: SmallVec::new(),
             tt_move,
             quiets_generated: in_check,
             index: 0,
@@ -629,7 +632,7 @@ impl MainMovePicker {
 
         if in_check {
             let moves = position.generate_legal_moves_mut(false);
-            picker.push_ordered(position, moves, tt_move, context, order_context);
+            picker.push_ordered(position, moves, tt_move, context, order_context, false);
             return picker;
         }
 
@@ -639,7 +642,7 @@ impl MainMovePicker {
 
         let mut captures = position.generate_legal_moves_mut(true);
         captures.retain(|mv| *mv != tt_move);
-        picker.push_ordered(position, captures, Move::NONE, context, order_context);
+        picker.push_ordered(position, captures, Move::NONE, context, order_context, true);
         picker
     }
 
@@ -673,7 +676,8 @@ impl MainMovePicker {
     ) {
         let mut quiets = position.generate_legal_quiets_mut();
         quiets.retain(|mv| *mv != self.tt_move);
-        self.push_ordered(position, quiets, Move::NONE, context, order_context);
+        self.push_ordered(position, quiets, Move::NONE, context, order_context, false);
+        self.moves.extend(self.bad_captures.drain(..));
         self.quiets_generated = true;
     }
 
@@ -701,6 +705,7 @@ impl MainMovePicker {
         tt_move: Move,
         context: &SearchContext,
         order_context: &MoveOrderContext,
+        defer_bad_captures: bool,
     ) {
         if moves.is_empty() {
             return;
@@ -712,7 +717,13 @@ impl MainMovePicker {
             .map(|mv| main_move_entry(position, mv, tt_move, &heuristics, order_context))
             .collect::<SmallVec<[_; 128]>>();
         entries.sort_by_key(|entry| Reverse(entry.order_score));
-        self.moves.extend(entries);
+        for entry in entries {
+            if defer_bad_captures && entry.see_score < 0 {
+                self.bad_captures.push(entry);
+            } else {
+                self.moves.push(entry);
+            }
+        }
     }
 }
 
@@ -2303,7 +2314,9 @@ fn negamax(
         }
     }
 
-    while let Some((searched_index, entry)) = move_picker.next(position, context, &order_context) {
+    let mut searched_count = 0;
+    let mut quiet_count = 0;
+    while let Some((_, entry)) = move_picker.next(position, context, &order_context) {
         if context.should_stop() {
             break;
         }
@@ -2315,6 +2328,11 @@ fn negamax(
         let quiet_score = entry.quiet_score;
         let capture_score = entry.capture_score;
         let special_quiet = entry.special_quiet;
+        let searched_index = searched_count;
+        let quiet_index = quiet_count;
+        if is_quiet {
+            quiet_count += 1;
+        }
 
         if futility_pruning && searched_index > 0 && is_quiet && !gives_check {
             continue;
@@ -2324,7 +2342,7 @@ fn negamax(
             if improving {
                 lmp_limit += 2;
             }
-            if searched_index >= lmp_limit && quiet_score <= 0 {
+            if quiet_index >= lmp_limit && quiet_score <= 0 {
                 continue;
             }
         }
@@ -2471,6 +2489,7 @@ fn negamax(
             best_pv.extend(child_pv);
         }
         alpha = alpha.max(score);
+        searched_count += 1;
         if alpha >= beta {
             context.beta_cuts += 1;
             if is_quiet {
@@ -2967,6 +2986,7 @@ fn main_move_entry(
     let gives_check = position.gives_check(mv);
     let mut quiet_score = 0;
     let mut capture_score = 0;
+    let mut see_score = 0;
     let mut order_score = 0_i32;
 
     if mv == tt_move {
@@ -2975,7 +2995,7 @@ fn main_move_entry(
 
     if let Some(captured_kind) = captured_kind {
         let captured_value = piece_value(captured_kind);
-        let see_score = capture_order_see_score(position, piece, mv, captured_kind);
+        see_score = capture_order_see_score(position, piece, mv, captured_kind);
         capture_score = captured_value + heuristics.capture_history_score(piece, mv, captured_kind);
         order_score += 20_000 + captured_value * 16 - piece_value(piece.kind) / 8
             + see_score * 4
@@ -3034,6 +3054,7 @@ fn main_move_entry(
         gives_check,
         quiet_score,
         capture_score,
+        see_score,
         special_quiet: captured_kind.is_none()
             && (mv == order_context.killers[0]
                 || mv == order_context.killers[1]
@@ -3944,6 +3965,51 @@ mod tests {
         assert_eq!(report.depth, MAX_SEARCH_DEPTH);
         assert_eq!(report.best_move, forced);
         assert_eq!(report.score, MATE - 1);
+    }
+
+    #[test]
+    fn main_picker_defers_losing_captures_without_losing_moves() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/9/9/9/4p4/9/9/prn6/2P6/R4K3 w - - 0 1").unwrap();
+        let losing = position.parse_uci_move("a0a2").unwrap();
+        let winning = position.parse_uci_move("c1c2").unwrap();
+        let quiet = position.parse_uci_move("a0a1").unwrap();
+        assert!(position.see_legal_capture(losing) < 0);
+        let context = test_search_context(&searcher, None);
+        let order = MoveOrderContext {
+            side_to_move: position.side_to_move(),
+            prev_piece: None,
+            prev_to: None,
+            prev2_piece: None,
+            prev2_to: None,
+            pawn_key: position.pawn_hash(),
+            killers: [Move::NONE; 2],
+            countermove: Move::NONE,
+            ply: 1,
+        };
+        for tt_move in [Move::NONE, losing] {
+            let mut picker = MainMovePicker::new(&mut position, tt_move, &context, &order, false);
+            let mut picked = Vec::new();
+            while let Some((_, entry)) = picker.next(&mut position, &context, &order) {
+                picked.push(entry.mv);
+            }
+            let index = |mv| {
+                picked
+                    .iter()
+                    .position(|&candidate| candidate == mv)
+                    .unwrap()
+            };
+            if tt_move.is_none() {
+                assert!(index(winning) < index(quiet));
+                assert!(index(quiet) < index(losing));
+            } else {
+                assert_eq!(picked[0], tt_move);
+            }
+            let mut expected = position.legal_moves();
+            expected.sort_by_key(|mv| mv.raw());
+            picked.sort_by_key(|mv| mv.raw());
+            assert_eq!(picked, expected);
+        }
     }
 
     #[test]
