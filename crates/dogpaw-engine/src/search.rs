@@ -864,6 +864,9 @@ struct SearchContext {
     killers: [[Move; 2]; MAX_KILLER_PLY],
     evals: [i32; MAX_KILLER_PLY],
     pending_global_nodes: u64,
+    singular_verification: bool,
+    #[cfg(test)]
+    singular_extensions: u64,
 }
 
 impl SearchContext {
@@ -879,6 +882,9 @@ impl SearchContext {
             killers: [[Move::NONE; 2]; MAX_KILLER_PLY],
             evals: [i32::MIN; MAX_KILLER_PLY],
             pending_global_nodes: 0,
+            singular_verification: false,
+            #[cfg(test)]
+            singular_extensions: 0,
         }
     }
 
@@ -2340,14 +2346,20 @@ fn negamax(
 
         let extension = if mv == tt_move
             && ENABLE_SINGULAR_EXTENSION
+            && !context.singular_verification
+            && depth >= 7
             && !root_node
             && !in_check
             && !pv_node
             && matches!(tt_bound, Bound::Exact)
-            && tt_depth >= depth as i16
+            && tt_depth >= depth as i16 - 1
             && tt_score.abs() < MATE_SCORE
             && singular_extension(position, context, tt_move, tt_score, depth, ply)
         {
+            #[cfg(test)]
+            {
+                context.singular_extensions += 1;
+            }
             1
         } else {
             0
@@ -3258,6 +3270,9 @@ fn singular_extension(
     let singular_beta = tt_score - (35 + 10 * depth);
     let reduced_depth = (depth / 2).max(1);
     let moves = position.generate_legal_moves_mut(false);
+    let previous_verification = context.singular_verification;
+    context.singular_verification = true;
+    let mut singular = true;
     for mv in moves {
         if mv == tt_move {
             continue;
@@ -3279,14 +3294,13 @@ fn singular_extension(
         );
         position.undo_move();
 
-        if context.should_stop() {
-            return false;
-        }
-        if score >= singular_beta {
-            return false;
+        if context.should_stop() || score >= singular_beta {
+            singular = false;
+            break;
         }
     }
-    true
+    context.singular_verification = previous_verification;
+    singular
 }
 
 fn quiescence_checks_left(ply: u8) -> u8 {
@@ -3930,6 +3944,50 @@ mod tests {
         assert_eq!(report.depth, MAX_SEARCH_DEPTH);
         assert_eq!(report.best_move, forced);
         assert_eq!(report.score, MATE - 1);
+    }
+
+    #[test]
+    fn singular_extension_is_reached_from_a_shallower_tt_entry() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::from_fen("4k4/9/9/9/4p4/9/9/9/r8/R4K3 w - - 0 1").unwrap();
+        let capture = position.parse_uci_move("a0a1").unwrap();
+        searcher.tt_store(position.key(), 6, 1120, None, capture, Bound::Exact, 0);
+        let mut context = test_search_context(&searcher, Some(200_000));
+        let mut pv = PvLine::new();
+        let _ = negamax(
+            &mut position,
+            &mut context,
+            7,
+            1499,
+            1500,
+            1,
+            None,
+            false,
+            &mut pv,
+        );
+        assert!(!context.should_stop());
+        assert!(context.singular_extensions > 0);
+        assert!(!context.singular_verification);
+        assert_eq!(pv.first(), Some(&capture));
+    }
+
+    #[test]
+    fn singular_verification_stops_without_leaking_its_guard() {
+        let searcher = Searcher::without_default_network();
+        let mut position = Position::default();
+        let before = position.to_fen();
+        let mv = position.legal_moves()[0];
+        let mut context = test_search_context(&searcher, Some(1));
+        assert!(!singular_extension(
+            &mut position,
+            &mut context,
+            mv,
+            100,
+            7,
+            1
+        ));
+        assert!(!context.singular_verification);
+        assert_eq!(position.to_fen(), before);
     }
 
     #[test]
