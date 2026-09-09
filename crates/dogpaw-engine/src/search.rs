@@ -2120,6 +2120,7 @@ fn negamax(
         && ply > 0
         && depth > 2
         && beta.abs() < MATE_SCORE
+        && null_move_material_ok(position)
     {
         let (raw_eval, corrected_eval) =
             if let (Some(raw_eval), Some(corrected_eval)) = (static_eval_raw, static_eval) {
@@ -3161,6 +3162,12 @@ fn non_pawn_material_for(position: &Position, side: Color) -> i32 {
     .sum()
 }
 
+fn null_move_material_ok(position: &Position) -> bool {
+    // Zugzwang is common in sparse Xiangqi endings; require enough pawn or
+    // non-pawn material before assuming a pass is useful.
+    piece_count(position, PieceKind::Pawn) >= 2 || non_pawn_material(position) >= 1_800
+}
+
 fn piece_count(position: &Position, kind: PieceKind) -> i32 {
     Color::ALL
         .iter()
@@ -3959,6 +3966,16 @@ mod tests {
         assert_eq!(report.depth, MAX_SEARCH_DEPTH);
         assert_eq!(report.best_move, forced);
         assert_eq!(report.score, MATE - 1);
+    }
+
+    #[test]
+    fn null_move_is_disabled_in_sparse_endings() {
+        let pawn_end = Position::from_fen("4k4/9/9/9/9/9/9/9/4P4/4K4 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&pawn_end));
+        let rook_end = Position::from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&rook_end));
+        let rich = Position::default();
+        assert!(null_move_material_ok(&rich));
     }
 
     #[test]
