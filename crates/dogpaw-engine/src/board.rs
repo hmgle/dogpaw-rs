@@ -1697,9 +1697,7 @@ impl Position {
         ];
 
         for kind in ORDER {
-            let mut pieces = attackers
-                & (self.piece_bitboard(Color::White, kind)
-                    | self.piece_bitboard(Color::Black, kind));
+            let mut pieces = attackers & self.piece_bitboard(side, kind);
             while pieces != 0 {
                 let from = Square::from_index(pieces.trailing_zeros() as u8);
                 pieces &= pieces - 1;
@@ -1715,15 +1713,49 @@ impl Position {
                 let enemies = self.occupied_by_color[side.opposite().index()]
                     & remaining
                     & !square_bb(target);
-                let attacks = self.attackers_to_bitboard(king, after)
-                    | (attacks::rook_attacks(king, after).as_u128()
-                        & self.piece_bitboard(side.opposite(), PieceKind::King));
-                if attacks & enemies == 0 {
+                if !self.king_attacked_by_remaining(king, side.opposite(), after, enemies) {
                     return Some((kind, from));
                 }
             }
         }
         None
+    }
+
+    fn king_attacked_by_remaining(
+        &self,
+        king: Square,
+        enemy: Color,
+        occupied: attacks::Bitboard,
+        remaining: PieceBitboard,
+    ) -> bool {
+        // SEE removes pieces without updating the position's piece bitboards.
+        // Query only surviving enemies, and skip attack tables for absent kinds.
+        let rooks_and_king = (self.piece_bitboard(enemy, PieceKind::Rook)
+            | self.piece_bitboard(enemy, PieceKind::King))
+            & remaining;
+        if rooks_and_king != 0
+            && attacks::rook_attacks(king, occupied).as_u128() & rooks_and_king != 0
+        {
+            return true;
+        }
+        let cannons = self.piece_bitboard(enemy, PieceKind::Cannon) & remaining;
+        if cannons != 0 && attacks::cannon_attacks(king, occupied).as_u128() & cannons != 0 {
+            return true;
+        }
+        let knights = self.piece_bitboard(enemy, PieceKind::Knight) & remaining;
+        if knights != 0 && attacks::knight_to_attacks(king, occupied).as_u128() & knights != 0 {
+            return true;
+        }
+        let pawns = self.piece_bitboard(enemy, PieceKind::Pawn) & remaining;
+        if pawns != 0 && attacks::pawn_attacks_to(enemy, king).as_u128() & pawns != 0 {
+            return true;
+        }
+        let bishops = self.piece_bitboard(enemy, PieceKind::Bishop) & remaining;
+        if bishops != 0 && attacks::bishop_attacks(king, occupied).as_u128() & bishops != 0 {
+            return true;
+        }
+        let advisors = self.piece_bitboard(enemy, PieceKind::Advisor) & remaining;
+        advisors != 0 && attacks::advisor_attacks(king).as_u128() & advisors != 0
     }
 
     #[cfg(test)]
@@ -2250,52 +2282,74 @@ mod tests {
 
     #[test]
     fn see_recapture_legality_matches_make_unmake() {
-        let mut position = Position::default();
         let mut checked = 0;
-        for turn in 0..64 {
-            for capture in position.legal_captures() {
-                let target = capture.to();
-                let mut trial = position.clone();
-                trial.do_move(capture).unwrap();
-                let mut occupied = position.occupied.as_u128() & !square_bb(capture.from());
-                loop {
-                    let side = trial.side_to_move;
-                    let candidates = position
-                        .attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied))
-                        & position.occupied_by_color[side.index()]
-                        & occupied;
-                    let chosen =
-                        position.least_valuable_legal_attacker(candidates, side, target, occupied);
-                    let legal = trial
-                        .legal_captures()
-                        .into_iter()
-                        .filter(|mv| mv.to() == target)
-                        .collect::<Vec<_>>();
-                    checked += 1;
-                    let Some((_, from)) = chosen else {
-                        assert!(
-                            legal.is_empty(),
+        for seed in 0..16 {
+            let mut position = Position::default();
+            for turn in 0..96 {
+                for capture in position.legal_captures() {
+                    let target = capture.to();
+                    let mut trial = position.clone();
+                    trial.do_move(capture).unwrap();
+                    let mut occupied = position.occupied.as_u128() & !square_bb(capture.from());
+                    loop {
+                        let side = trial.side_to_move;
+                        let candidates = position
+                            .attackers_to_bitboard(target, attacks::Bitboard::from_u128(occupied))
+                            & position.occupied_by_color[side.index()]
+                            & occupied;
+                        let chosen = position
+                            .least_valuable_legal_attacker(candidates, side, target, occupied);
+                        let legal = trial
+                            .legal_captures()
+                            .into_iter()
+                            .filter(|mv| mv.to() == target)
+                            .collect::<Vec<_>>();
+                        let cheapest = legal.iter().min_by_key(|mv| {
+                            let kind = trial.piece_at(mv.from()).unwrap().kind;
+                            let rank = match kind {
+                                PieceKind::Pawn => 0,
+                                PieceKind::Advisor => 1,
+                                PieceKind::Bishop => 2,
+                                PieceKind::Knight => 3,
+                                PieceKind::Cannon => 4,
+                                PieceKind::Rook => 5,
+                                PieceKind::King => 6,
+                            };
+                            (rank, mv.from().index())
+                        });
+                        assert_eq!(
+                            chosen.map(|(_, from)| from),
+                            cheapest.map(|mv| mv.from()),
                             "{} target={}",
                             trial.to_fen(),
                             target.coord()
                         );
-                        break;
-                    };
-                    let mv = Move::new(from, target);
-                    assert!(legal.contains(&mv), "{} move={}", trial.to_fen(), mv.uci());
-                    trial.do_move(mv).unwrap();
-                    occupied &= !square_bb(from);
+                        checked += 1;
+                        let Some((_, from)) = chosen else {
+                            assert!(
+                                legal.is_empty(),
+                                "{} target={}",
+                                trial.to_fen(),
+                                target.coord()
+                            );
+                            break;
+                        };
+                        let mv = Move::new(from, target);
+                        assert!(legal.contains(&mv), "{} move={}", trial.to_fen(), mv.uci());
+                        trial.do_move(mv).unwrap();
+                        occupied &= !square_bb(from);
+                    }
                 }
+                let moves = position.legal_moves();
+                if moves.is_empty() {
+                    break;
+                }
+                position
+                    .do_move(moves[(turn * 37 + seed * 101 + 11) % moves.len()])
+                    .unwrap();
             }
-            let moves = position.legal_moves();
-            if moves.is_empty() {
-                break;
-            }
-            position
-                .do_move(moves[(turn * 37 + 11) % moves.len()])
-                .unwrap();
         }
-        assert!(checked > 100);
+        assert!(checked > 1_000);
     }
 
     #[test]
