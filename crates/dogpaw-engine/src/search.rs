@@ -657,17 +657,16 @@ impl MainMovePicker {
         position: &mut Position,
         context: &SearchContext,
         order_context: &MoveOrderContext,
-    ) -> Option<(usize, MoveEntry)> {
+    ) -> Option<MoveEntry> {
         if self.index == self.moves.len() && !self.quiets_generated {
             self.append_quiets(position, context, order_context);
         }
         if self.index >= self.moves.len() {
             return None;
         }
-        let searched_index = self.index;
         let entry = self.moves[self.index];
         self.index += 1;
-        Some((searched_index, entry))
+        Some(entry)
     }
 
     fn append_quiets(
@@ -2326,7 +2325,7 @@ fn negamax(
     // `quiet_count` counts quiet candidates seen by LMP, including skipped ones.
     let mut searched_count: usize = 0;
     let mut quiet_count: usize = 0;
-    while let Some((_, entry)) = move_picker.next(position, context, &order_context) {
+    while let Some(entry) = move_picker.next(position, context, &order_context) {
         if context.should_stop() {
             break;
         }
@@ -2366,7 +2365,7 @@ fn negamax(
         {
             if let Some(static_eval) = static_eval {
                 let margin = capture_score + 90 * depth;
-                if static_eval + margin <= alpha && position.see(mv) < 0 {
+                if static_eval + margin <= alpha && entry.see_score < 0 {
                     continue;
                 }
             }
@@ -4140,7 +4139,7 @@ mod tests {
         for tt_move in [Move::NONE, losing] {
             let mut picker = MainMovePicker::new(&mut position, tt_move, &context, &order, false);
             let mut picked = Vec::new();
-            while let Some((_, entry)) = picker.next(&mut position, &context, &order) {
+            while let Some(entry) = picker.next(&mut position, &context, &order) {
                 picked.push(entry.mv);
             }
             let index = |mv| {
