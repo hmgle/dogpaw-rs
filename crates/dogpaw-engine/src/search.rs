@@ -881,6 +881,7 @@ struct SearchContext {
     #[cfg(test)]
     singular_extensions: u64,
     #[cfg(test)]
+    // Recursive quiet-check candidates, excluding terminal-only overflow checks.
     quiet_checks_searched: usize,
 }
 
@@ -2842,19 +2843,23 @@ fn qsearch(
             prev_move,
         );
         for (index, mv) in quiet_checks.into_iter().enumerate() {
-            if index >= QSEARCH_MAX_QUIET_CHECKS {
-                break;
-            }
-            #[cfg(test)]
-            {
-                context.quiet_checks_searched += 1;
-            }
             if context.should_stop() {
                 break;
             }
             position
                 .do_move_with_check_hint(mv, true)
                 .expect("legal quiet check");
+            // History ordering must not hide an immediate mate beyond the
+            // recursive candidate budget. Let qsearch apply repetition and
+            // draw rules to terminal children instead of assuming a mate here.
+            if index >= QSEARCH_MAX_QUIET_CHECKS && position.has_legal_moves() {
+                position.undo_move();
+                continue;
+            }
+            #[cfg(test)]
+            if index < QSEARCH_MAX_QUIET_CHECKS {
+                context.quiet_checks_searched += 1;
+            }
             context.propagate_move(position, mv);
             let mut child_pv = PvLine::new();
             let score = -qsearch(
@@ -4044,23 +4049,51 @@ mod tests {
 
     #[test]
     fn qsearch_does_not_truncate_quiet_checks_by_history_order() {
+        assert_qsearch_mate_survives_history("4k4/1R7/9/3N5/9/5R3/9/9/9/5K3 w - - 0 1", 4);
+        assert_qsearch_mate_survives_history(
+            "4k4/5C3/4N4/C8/9/6R2/9/4R1N2/9/5K3 w - - 0 1",
+            QSEARCH_MAX_QUIET_CHECKS,
+        );
+    }
+
+    #[test]
+    fn qsearch_overflow_mate_respects_draw_clock() {
+        assert_qsearch_mate_survives_history(
+            "4k4/5C3/4N4/C8/9/6R2/9/4R1N2/9/5K3 w - - 119 1",
+            QSEARCH_MAX_QUIET_CHECKS,
+        );
+    }
+
+    fn assert_qsearch_mate_survives_history(fen: &str, min_nonmates: usize) {
         let searcher = Searcher::without_default_network();
-        let mut position = Position::from_fen("4k4/1R7/9/3N5/9/5R3/9/9/9/5K3 w - - 0 1").unwrap();
-        let checks = position.generate_legal_quiet_checks_mut();
+        let mut position = Position::from_fen(fen).unwrap();
+        let mut checks = position.generate_legal_quiet_checks_mut();
         let mut nonmates = 0;
-        for mv in checks {
+        let mut mates = Vec::new();
+        for &mv in &checks {
             position.do_move(mv).unwrap();
             let mate = !position.has_legal_moves();
             position.undo_move();
-            if !mate {
+            if mate {
+                mates.push(mv);
+            } else {
                 nonmates += 1;
                 searcher.heuristics.lock().history[history_index(position.side_to_move(), mv)] =
                     MAX_HISTORY;
             }
         }
-        assert!(nonmates >= 4, "fixture needs four checks ahead of mate");
+        assert!(nonmates >= min_nonmates);
+        assert!(!mates.is_empty());
         let mut context = test_search_context(&searcher, None);
+        order_moves(&position, &mut checks, Move::NONE, &context, 8, None);
+        assert!(checks[..min_nonmates].iter().all(|mv| !mates.contains(mv)));
         let mut pv = PvLine::new();
+        let draw_on_quiet_move = position.halfmove_clock() == 119;
+        let expected = if draw_on_quiet_move {
+            searcher.static_eval_pair(&mut position).1
+        } else {
+            MATE - 9
+        };
         assert_eq!(
             qsearch(
                 &mut position,
@@ -4073,8 +4106,15 @@ mod tests {
                 &mut pv,
                 false
             ),
-            MATE - 9
+            expected
         );
+        if draw_on_quiet_move {
+            assert!(pv.is_empty());
+        } else {
+            assert!(mates.contains(&pv[0]));
+        }
+        assert!(context.quiet_checks_searched <= QSEARCH_MAX_QUIET_CHECKS);
+        assert_eq!(position.to_fen(), fen);
     }
 
     #[test]
