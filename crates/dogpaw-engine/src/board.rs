@@ -907,6 +907,7 @@ impl Position {
         nodes
     }
 
+    #[cfg(test)]
     pub(crate) fn see(&self, mv: Move) -> i32 {
         if !self.is_legal(mv) {
             return 0;
