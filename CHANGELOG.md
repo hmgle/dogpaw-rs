@@ -30,6 +30,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Exclude illegal pinned recaptures from SEE and check exchange king safety
+  using only surviving enemy pieces, with broader make/unmake coverage.
+- Stage losing captures after quiet moves and reuse cached SEE results for
+  capture pruning while counting searched moves separately from candidates.
+- Enable singular verification from the preceding TT depth and guard
+  against nested verification; gate null moves on the moving side's material.
+- Search quiet checks at deep quiescence leaves and preserve immediate mates
+  beyond the eight-candidate recursive limit, including draw-clock handling.
+
 ## [0.2.0] - 2026-09-05
 
 - Strengthen selective search: precomputed late move reduction table with the direct reduction formula, tightened LMR and quiescence hot paths, and conservative singular extensions.

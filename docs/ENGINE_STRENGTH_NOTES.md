@@ -4,6 +4,9 @@ This document describes how to reproduce strength checks for `dogpaw-rs`.
 Checked-in reports should stay small and reproducible. Store raw games,
 large logs, and generated summaries under `local/`, which is ignored by git.
 
+The [September 10 search review follow-up](SEARCH_REVIEW_FOLLOWUP_ZH.md)
+records the quiet-mate fix, SEE optimizations, and their validation results.
+
 ## Baseline Checks
 
 Run these before comparing playing strength:
