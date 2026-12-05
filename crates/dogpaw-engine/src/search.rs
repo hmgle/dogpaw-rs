@@ -136,75 +136,52 @@ struct TTEntry {
     has_eval: bool,
 }
 
-#[derive(Debug)]
-struct AtomicTTEntry {
-    sequence: AtomicU64,
-    key: AtomicU64,
-    score_eval: AtomicU64,
-    metadata: AtomicU64,
-}
+const TT_NO_EVAL: i16 = i16::MIN;
 
-impl Default for AtomicTTEntry {
-    fn default() -> Self {
-        Self {
-            sequence: AtomicU64::new(0),
-            key: AtomicU64::new(0),
-            score_eval: AtomicU64::new(0),
-            metadata: AtomicU64::new(0),
-        }
-    }
+#[repr(C)]
+#[derive(Debug, Default)]
+struct AtomicTTEntry {
+    key_xor_data: AtomicU64,
+    data: AtomicU64,
 }
 
 impl AtomicTTEntry {
-    fn load(&self) -> Option<TTEntry> {
-        let before = self.sequence.load(AtomicOrdering::Acquire);
-        if before & 1 != 0 {
+    #[inline(always)]
+    fn load_for_key(&self, key: u64) -> Option<TTEntry> {
+        let data = self.data.load(AtomicOrdering::Relaxed);
+        let key_xor = self.key_xor_data.load(AtomicOrdering::Relaxed);
+        if (key_xor ^ data) != key {
             return None;
         }
-        let key = self.key.load(AtomicOrdering::Relaxed);
+        Some(unpack_tt_entry(key, data))
+    }
+
+    #[inline(always)]
+    fn load(&self) -> Option<TTEntry> {
+        let data = self.data.load(AtomicOrdering::Relaxed);
+        let key_xor = self.key_xor_data.load(AtomicOrdering::Relaxed);
+        let key = key_xor ^ data;
         if key == 0 {
             return None;
         }
-        let score_eval = self.score_eval.load(AtomicOrdering::Relaxed);
-        let metadata = self.metadata.load(AtomicOrdering::Relaxed);
-        let after = self.sequence.load(AtomicOrdering::Acquire);
-        if before != after || after & 1 != 0 {
-            return None;
-        }
-        Some(unpack_tt_entry(key, score_eval, metadata))
+        Some(unpack_tt_entry(key, data))
     }
 
+    #[inline(always)]
     fn store(&self, entry: TTEntry) {
-        let mut sequence = self.sequence.load(AtomicOrdering::Relaxed);
-        loop {
-            if sequence & 1 != 0 {
-                std::hint::spin_loop();
-                sequence = self.sequence.load(AtomicOrdering::Relaxed);
-                continue;
-            }
-            match self.sequence.compare_exchange_weak(
-                sequence,
-                sequence.wrapping_add(1),
-                AtomicOrdering::Acquire,
-                AtomicOrdering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(current) => sequence = current,
-            }
-        }
-        let (score_eval, metadata) = pack_tt_entry(entry);
-        self.key.store(entry.key, AtomicOrdering::Relaxed);
-        self.score_eval.store(score_eval, AtomicOrdering::Relaxed);
-        self.metadata.store(metadata, AtomicOrdering::Relaxed);
-        self.sequence
-            .store(sequence.wrapping_add(2), AtomicOrdering::Release);
+        let data = pack_tt_entry(entry);
+        self.data.store(data, AtomicOrdering::Relaxed);
+        self.key_xor_data
+            .store(entry.key ^ data, AtomicOrdering::Relaxed);
     }
 
     fn clear(&self) {
-        self.store(TTEntry::default());
+        self.data.store(0, AtomicOrdering::Relaxed);
+        self.key_xor_data.store(0, AtomicOrdering::Relaxed);
     }
 }
 
+#[repr(align(64))]
 #[derive(Debug, Default)]
 struct TTCluster {
     entries: [AtomicTTEntry; TT_CLUSTER_SIZE],
@@ -254,12 +231,18 @@ impl SharedTranspositionTable {
         (used * 1000 / (sample * TT_CLUSTER_SIZE)) as u16
     }
 
+    #[inline(always)]
     fn probe(&self, key: u64) -> Option<TTEntry> {
-        self.clusters[self.cluster_index(key)]
-            .entries
-            .iter()
-            .filter_map(AtomicTTEntry::load)
-            .find(|entry| entry.key == key)
+        if key == 0 {
+            return None;
+        }
+        let cluster = &self.clusters[self.cluster_index(key)];
+        for entry in &cluster.entries {
+            if let Some(found) = entry.load_for_key(key) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     fn store(
@@ -272,37 +255,28 @@ impl SharedTranspositionTable {
         bound: Bound,
         age: u8,
     ) {
+        let age = age & 0x3f;
         let cluster = &self.clusters[self.cluster_index(key)];
         let mut replacement_index = 0;
-        for index in 0..TT_CLUSTER_SIZE {
-            let entry = cluster.entries[index].load().unwrap_or_default();
-            if entry.key == key || entry.key == 0 {
-                replacement_index = index;
-                break;
-            }
-
-            let candidate = cluster.entries[replacement_index]
-                .load()
-                .unwrap_or_default();
-            if candidate.key == 0 {
-                continue;
-            }
-            if entry.age != age && candidate.age == age {
-                replacement_index = index;
-                continue;
-            }
-            if entry.age != age && candidate.age != age && entry.depth < candidate.depth {
-                replacement_index = index;
-                continue;
-            }
-            if entry.age == candidate.age && entry.depth < candidate.depth {
-                replacement_index = index;
+        let mut candidate = cluster.entries[0].load().unwrap_or_default();
+        if candidate.key != key && candidate.key != 0 {
+            for index in 1..TT_CLUSTER_SIZE {
+                let entry = cluster.entries[index].load().unwrap_or_default();
+                if entry.key == key || entry.key == 0 {
+                    replacement_index = index;
+                    candidate = entry;
+                    break;
+                }
+                if (entry.age != age && candidate.age == age)
+                    || (entry.age == candidate.age && entry.depth < candidate.depth)
+                    || (entry.age != age && candidate.age != age && entry.depth < candidate.depth)
+                {
+                    replacement_index = index;
+                    candidate = entry;
+                }
             }
         }
 
-        let candidate = cluster.entries[replacement_index]
-            .load()
-            .unwrap_or_default();
         let exact_with_depth_margin = matches!(bound, Bound::Exact)
             && depth + TT_EXACT_REPLACE_DEPTH_MARGIN >= candidate.depth;
         if candidate.age != age
@@ -335,52 +309,66 @@ impl SharedTranspositionTable {
         }
     }
 
+    #[inline(always)]
     fn cluster_index(&self, key: u64) -> usize {
         key as usize & self.cluster_mask
     }
 }
 
-fn pack_tt_entry(entry: TTEntry) -> (u64, u64) {
-    let score_eval = entry.score as u32 as u64 | ((entry.eval as u32 as u64) << 32);
+#[inline(always)]
+fn pack_tt_entry(entry: TTEntry) -> u64 {
+    let score = entry.score.clamp(-INF, INF) as i16 as u16 as u64;
+    let eval = if entry.has_eval {
+        entry.eval.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16
+    } else {
+        TT_NO_EVAL
+    } as u16 as u64;
+    let mv = entry.best_move.raw() as u64;
+    let depth = (entry.depth.clamp(i8::MIN as i16, i8::MAX as i16) as i8) as u8 as u64;
     let bound = match entry.bound {
         Bound::Upper => 0_u64,
         Bound::Lower => 1,
         Bound::Exact => 2,
     };
-    let metadata = entry.best_move.raw() as u64
-        | ((entry.depth as u16 as u64) << 16)
-        | (bound << 32)
-        | ((entry.age as u64) << 34)
-        | ((entry.has_eval as u64) << 42);
-    (score_eval, metadata)
+    let age = (entry.age & 0x3f) as u64;
+    score | (eval << 16) | (mv << 32) | (depth << 48) | (bound << 56) | (age << 58)
 }
 
-fn unpack_tt_entry(key: u64, score_eval: u64, metadata: u64) -> TTEntry {
+#[inline(always)]
+fn unpack_tt_entry(key: u64, data: u64) -> TTEntry {
+    let score = i32::from(data as u16 as i16);
+    let eval_i16 = ((data >> 16) as u16) as i16;
+    let has_eval = eval_i16 != TT_NO_EVAL;
+    let eval = if has_eval { i32::from(eval_i16) } else { 0 };
+    let best_move = Move::from_raw((data >> 32) as u16);
+    let depth = i16::from(((data >> 48) as u8) as i8);
+    let bound = match (data >> 56) & 0b11 {
+        1 => Bound::Lower,
+        2 => Bound::Exact,
+        _ => Bound::Upper,
+    };
+    let age = ((data >> 58) & 0x3f) as u8;
     TTEntry {
         key,
-        score: score_eval as u32 as i32,
-        eval: (score_eval >> 32) as u32 as i32,
-        best_move: Move::from_raw(metadata as u16),
-        depth: ((metadata >> 16) as u16) as i16,
-        bound: match (metadata >> 32) & 0b11 {
-            1 => Bound::Lower,
-            2 => Bound::Exact,
-            _ => Bound::Upper,
-        },
-        age: ((metadata >> 34) & 0xff) as u8,
-        has_eval: ((metadata >> 42) & 1) != 0,
+        depth,
+        score,
+        eval,
+        best_move,
+        bound,
+        age,
+        has_eval,
     }
 }
 
 #[derive(Debug, Clone)]
 struct SearchHeuristics {
-    history: Vec<i32>,
+    history: Vec<i16>,
     countermoves: [[Move; BOARD_LEN]; BOARD_LEN],
-    continuation_history: Vec<i32>,
-    low_ply_history: Vec<i32>,
-    pawn_history: Vec<i32>,
-    capture_history: Vec<i32>,
-    correction_history: Vec<i32>,
+    continuation_history: Vec<i16>,
+    low_ply_history: Vec<i16>,
+    pawn_history: Vec<i16>,
+    capture_history: Vec<i16>,
+    correction_history: Vec<i16>,
 }
 
 impl Default for SearchHeuristics {
@@ -398,6 +386,18 @@ impl Default for SearchHeuristics {
 }
 
 impl SearchHeuristics {
+    fn empty() -> Self {
+        Self {
+            history: Vec::new(),
+            countermoves: [[Move::NONE; BOARD_LEN]; BOARD_LEN],
+            continuation_history: Vec::new(),
+            low_ply_history: Vec::new(),
+            pawn_history: Vec::new(),
+            capture_history: Vec::new(),
+            correction_history: Vec::new(),
+        }
+    }
+
     fn age(&mut self) {
         self.history.iter_mut().for_each(|entry| *entry /= 2);
         self.capture_history
@@ -415,14 +415,17 @@ impl SearchHeuristics {
             .for_each(|entry| *entry /= 2);
     }
 
+    #[inline(always)]
     fn history_score(&self, color: Color, mv: Move) -> i32 {
-        self.history[history_index(color, mv)]
+        i32::from(self.history[history_index(color, mv)])
     }
 
+    #[inline(always)]
     fn countermove(&self, prev_move: Move) -> Move {
         self.countermoves[prev_move.from().index()][prev_move.to().index()]
     }
 
+    #[inline(always)]
     fn continuation_score(
         &self,
         prev_piece: Option<crate::board::Piece>,
@@ -433,31 +436,37 @@ impl SearchHeuristics {
         let (Some(prev_piece), Some(prev_to)) = (prev_piece, prev_to) else {
             return 0;
         };
-        self.continuation_history[continuation_index(prev_piece, prev_to, current_piece, mv)]
+        i32::from(
+            self.continuation_history[continuation_index(prev_piece, prev_to, current_piece, mv)],
+        )
     }
 
+    #[inline(always)]
     fn low_ply_score(&self, ply: u8, mv: Move) -> i32 {
         if ply as usize >= LOW_PLY_HISTORY_SIZE {
             return 0;
         }
-        self.low_ply_history[low_ply_index(ply, mv)]
+        i32::from(self.low_ply_history[low_ply_index(ply, mv)])
     }
 
+    #[inline(always)]
     fn pawn_history_score(&self, pawn_key: u64, piece: crate::board::Piece, mv: Move) -> i32 {
-        self.pawn_history[pawn_history_score_index(pawn_key, piece, mv)]
+        i32::from(self.pawn_history[pawn_history_score_index(pawn_key, piece, mv)])
     }
 
+    #[inline(always)]
     fn capture_history_score(
         &self,
         piece: crate::board::Piece,
         mv: Move,
         captured: PieceKind,
     ) -> i32 {
-        self.capture_history[capture_history_index(piece, mv, captured)]
+        i32::from(self.capture_history[capture_history_index(piece, mv, captured)])
     }
 
+    #[inline(always)]
     fn correction_score(&self, key: u64, color: Color) -> i32 {
-        self.correction_history[correction_entry_index(key, color)]
+        i32::from(self.correction_history[correction_entry_index(key, color)])
     }
 
     fn record_quiet_cutoff(
@@ -561,7 +570,8 @@ impl SearchHeuristics {
     fn update_correction(&mut self, key: u64, color: Color, bonus: i32) {
         let bonus = bonus.clamp(-MAX_CORRECTION, MAX_CORRECTION);
         let entry = &mut self.correction_history[correction_entry_index(key, color)];
-        *entry += bonus - (*entry * bonus.abs() / MAX_CORRECTION);
+        let cur = i32::from(*entry);
+        *entry = (cur + bonus - (cur * bonus.abs() / MAX_CORRECTION)) as i16;
     }
 }
 
@@ -693,12 +703,11 @@ impl MainMovePicker {
         context: &SearchContext,
         order_context: &MoveOrderContext,
     ) {
-        let heuristics = context.searcher.heuristics.lock();
         self.moves.push(main_move_entry(
             position,
             mv,
             mv,
-            &heuristics,
+            &context.heuristics,
             order_context,
         ));
     }
@@ -716,10 +725,9 @@ impl MainMovePicker {
             return;
         }
 
-        let heuristics = context.searcher.heuristics.lock();
         let mut entries = moves
             .into_iter()
-            .map(|mv| main_move_entry(position, mv, tt_move, &heuristics, order_context))
+            .map(|mv| main_move_entry(position, mv, tt_move, &context.heuristics, order_context))
             .collect::<SmallVec<[_; 128]>>();
         if entries.len() > 1 {
             entries.sort_by_key(|entry| Reverse(entry.order_score));
@@ -759,6 +767,7 @@ impl WorkerSummary {
 
 struct SharedSearchControl {
     stopper: SearchStopper,
+    internal_stop: AtomicBool,
     start: Instant,
     soft_limit: Option<Duration>,
     hard_limit: Option<Duration>,
@@ -773,6 +782,7 @@ impl SharedSearchControl {
 
     fn should_stop(&self) -> bool {
         self.stopper.is_stopped()
+            || self.internal_stop.load(AtomicOrdering::Relaxed)
             || self
                 .hard_limit
                 .map(|limit| self.elapsed() >= limit)
@@ -785,6 +795,7 @@ impl SharedSearchControl {
 
     fn should_stop_with_pending_nodes(&self, pending_nodes: u64) -> bool {
         self.stopper.is_stopped()
+            || self.internal_stop.load(AtomicOrdering::Relaxed)
             || self
                 .hard_limit
                 .map(|limit| self.elapsed() >= limit)
@@ -874,6 +885,10 @@ impl SharedSearchControl {
 struct SearchContext {
     searcher: Searcher,
     shared: Arc<SharedSearchControl>,
+    heuristics: SearchHeuristics,
+    write_back_heuristics: bool,
+    stopped: bool,
+    has_max_nodes: bool,
     nodes: u64,
     qnodes: u64,
     tthits: u64,
@@ -890,11 +905,43 @@ struct SearchContext {
     quiet_checks_searched: usize,
 }
 
+impl Drop for SearchContext {
+    fn drop(&mut self) {
+        if self.write_back_heuristics && !self.heuristics.history.is_empty() {
+            *self.searcher.heuristics.lock() =
+                std::mem::replace(&mut self.heuristics, SearchHeuristics::empty());
+        }
+    }
+}
+
 impl SearchContext {
     fn new(searcher: Searcher, shared: Arc<SharedSearchControl>) -> Self {
+        let heuristics = {
+            let mut guard = searcher.heuristics.lock();
+            if guard.history.is_empty() {
+                SearchHeuristics::default()
+            } else {
+                std::mem::replace(&mut *guard, SearchHeuristics::empty())
+            }
+        };
+        Self::with_heuristics(searcher, shared, heuristics, true)
+    }
+
+    fn with_heuristics(
+        searcher: Searcher,
+        shared: Arc<SharedSearchControl>,
+        heuristics: SearchHeuristics,
+        write_back_heuristics: bool,
+    ) -> Self {
+        let has_max_nodes = shared.max_nodes.is_some();
+        let stopped = shared.should_stop();
         Self {
             searcher,
             shared,
+            heuristics,
+            write_back_heuristics,
+            stopped,
+            has_max_nodes,
             nodes: 0,
             qnodes: 0,
             tthits: 0,
@@ -911,28 +958,54 @@ impl SearchContext {
         }
     }
 
+    #[inline(always)]
     fn should_stop(&self) -> bool {
-        self.shared
-            .should_stop_with_pending_nodes(self.pending_global_nodes)
+        self.stopped
     }
 
+    #[inline(always)]
     fn visit_node(&mut self, ply: u8) {
         self.nodes += 1;
         self.seldepth = self.seldepth.max(ply);
         self.pending_global_nodes += 1;
-        if self.pending_global_nodes >= NODE_FLUSH_INTERVAL {
-            self.flush_global_nodes();
+        if self.pending_global_nodes >= NODE_FLUSH_INTERVAL || self.has_max_nodes {
+            self.flush_and_check_stop();
         }
     }
 
+    #[inline(always)]
     fn visit_qnode(&mut self, ply: u8) {
         self.nodes += 1;
         self.qnodes += 1;
         self.seldepth = self.seldepth.max(ply);
         self.pending_global_nodes += 1;
+        if self.pending_global_nodes >= NODE_FLUSH_INTERVAL || self.has_max_nodes {
+            self.flush_and_check_stop();
+        }
+    }
+
+    fn flush_and_check_stop(&mut self) {
         if self.pending_global_nodes >= NODE_FLUSH_INTERVAL {
             self.flush_global_nodes();
+            if !self.stopped && self.shared.should_stop() {
+                self.stopped = true;
+            }
+        } else if self.has_max_nodes
+            && !self.stopped
+            && self
+                .shared
+                .should_stop_with_pending_nodes(self.pending_global_nodes)
+        {
+            self.stopped = true;
         }
+    }
+
+    #[inline(always)]
+    fn corrected_static_eval(&self, position: &Position, raw: i32) -> i32 {
+        raw + self
+            .heuristics
+            .correction_score(position.key(), position.side_to_move())
+            / 16
     }
 
     fn killer_pair(&self, ply: u8) -> [Move; 2] {
@@ -1203,6 +1276,7 @@ impl Searcher {
         let budget = compute_search_budget(position.side_to_move(), &self.options, &limits);
         let shared = Arc::new(SharedSearchControl {
             stopper: stopper.unwrap_or_default(),
+            internal_stop: AtomicBool::new(false),
             start,
             soft_limit: budget.soft_limit,
             hard_limit: budget.hard_limit,
@@ -1272,117 +1346,186 @@ impl Searcher {
         let mut prev_score = 0;
         let mut prev_best_move = Move::NONE;
         let mut last_completed_score = 0;
-        let use_direct_root =
-            self.options.threads == 1 && self.options.multi_pv == 1 && limits.ban_moves.is_empty();
+        let use_direct_root = self.options.multi_pv == 1 && limits.ban_moves.is_empty();
+        if use_direct_root {
+            let helper_count = if limits.ponder {
+                0
+            } else {
+                self.options.threads.saturating_sub(1)
+            };
+            thread::scope(|scope| {
+                let mut helpers = Vec::with_capacity(helper_count);
+                for worker_id in 0..helper_count {
+                    let searcher = self.clone();
+                    let shared_helper = Arc::clone(&shared);
+                    let mut worker_root = root.clone();
+                    helpers.push(scope.spawn(move || {
+                        let mut context = SearchContext::with_heuristics(
+                            searcher,
+                            shared_helper,
+                            SearchHeuristics::default(),
+                            false,
+                        );
+                        let mut pv = PvLine::new();
+                        let mut helper_depth = 1_u8;
+                        while helper_depth <= target_depth && !context.should_stop() {
+                            let search_d = helper_depth
+                                .saturating_add(((worker_id + helper_depth as usize) & 1) as u8)
+                                .min(target_depth);
+                            pv.clear();
+                            let _ = negamax(
+                                &mut worker_root,
+                                &mut context,
+                                i32::from(search_d),
+                                -INF,
+                                INF,
+                                0,
+                                None,
+                                true,
+                                &mut pv,
+                            );
+                            helper_depth = helper_depth.saturating_add(1);
+                        }
+                        context.flush_global_nodes();
+                    }));
+                }
+
+                let mut main_context = SearchContext::new(self.clone(), Arc::clone(&shared));
+                for depth in 1..=target_depth {
+                    if main_context.should_stop() || shared.should_stop() {
+                        break;
+                    }
+
+                    let mut pv = PvLine::new();
+                    let score = if depth > 1 {
+                        let mut window = 12 + 18 * i32::from(depth) / 4;
+                        let mut alpha = (prev_score - window).max(-INF);
+                        let mut beta = (prev_score + window).min(INF);
+                        loop {
+                            pv.clear();
+                            let s = negamax(
+                                &mut root,
+                                &mut main_context,
+                                i32::from(depth),
+                                alpha,
+                                beta,
+                                0,
+                                None,
+                                true,
+                                &mut pv,
+                            );
+                            if main_context.should_stop() || pv.is_empty() {
+                                break s;
+                            }
+                            if s <= alpha {
+                                beta = (alpha + beta) / 2;
+                                window += window / 2;
+                                alpha = if window > 512 {
+                                    -INF
+                                } else {
+                                    (s - window).max(-INF)
+                                };
+                                continue;
+                            }
+                            if s >= beta {
+                                window += window / 2;
+                                beta = if window > 512 {
+                                    INF
+                                } else {
+                                    (s + window).min(INF)
+                                };
+                                continue;
+                            }
+                            prev_score = s;
+                            break s;
+                        }
+                    } else {
+                        let s = negamax(
+                            &mut root,
+                            &mut main_context,
+                            i32::from(depth),
+                            -INF,
+                            INF,
+                            0,
+                            None,
+                            true,
+                            &mut pv,
+                        );
+                        if !pv.is_empty() {
+                            prev_score = s;
+                        }
+                        s
+                    };
+
+                    main_context.flush_global_nodes();
+                    if (main_context.should_stop() || shared.should_stop()) && depth > 1 {
+                        break;
+                    }
+                    let Some(&best_mv) = pv.first() else {
+                        break;
+                    };
+
+                    let elapsed = shared.elapsed();
+                    let nodes = shared.global_nodes.load(AtomicOrdering::Relaxed);
+                    let nps = if elapsed.is_zero() {
+                        nodes
+                    } else {
+                        ((nodes as f64 / elapsed.as_secs_f64()) as u64).max(1)
+                    };
+                    let report = SearchReport {
+                        best_move: best_mv,
+                        ponder_move: pv.get(1).copied().unwrap_or(Move::NONE),
+                        score,
+                        depth,
+                        seldepth: main_context.seldepth.max(depth),
+                        nodes,
+                        nps,
+                        hashfull: self.tt_hashfull(),
+                        tthits: main_context.tthits,
+                        qnodes: main_context.qnodes,
+                        beta_cuts: main_context.beta_cuts,
+                        time: elapsed,
+                        pv: pv.to_vec(),
+                        pv_index: 1,
+                    };
+                    if let Some(reporter) = &limits.reporter {
+                        reporter(report.clone());
+                    }
+                    best = report;
+
+                    let best_move_changed = best.best_move != prev_best_move;
+                    prev_best_move = best.best_move;
+                    if shared.root_should_stop_after_iteration(
+                        best_move_changed,
+                        last_completed_score,
+                        best.score,
+                        depth,
+                    ) {
+                        break;
+                    }
+                    last_completed_score = best.score;
+                }
+                main_context.flush_global_nodes();
+                shared.internal_stop.store(true, AtomicOrdering::Relaxed);
+                for handle in helpers {
+                    let _ = handle.join();
+                }
+            });
+
+            best.time = shared.elapsed();
+            best.nodes = shared.global_nodes.load(AtomicOrdering::Relaxed);
+            best.hashfull = self.tt_hashfull();
+            best.nps = if best.time.is_zero() {
+                best.nodes
+            } else {
+                ((best.nodes as f64 / best.time.as_secs_f64()) as u64).max(1)
+            };
+            return best;
+        }
 
         for depth in 1..=target_depth {
             if shared.should_stop() {
                 break;
-            }
-
-            if use_direct_root {
-                let mut summary;
-                if depth > 1 {
-                    let mut window = 12 + 18 * i32::from(depth) / 4;
-                    loop {
-                        let alpha = (prev_score - window).max(-INF);
-                        let beta = (prev_score + window).min(INF);
-                        summary =
-                            self.search_root_direct(&root, depth, alpha, beta, Arc::clone(&shared));
-                        if shared.should_stop() && depth > 1 {
-                            break;
-                        }
-                        if summary.lines.is_empty() {
-                            break;
-                        }
-
-                        let best_score = summary.lines[0].score;
-                        if best_score <= alpha {
-                            window += window / 2;
-                            if window > 512 {
-                                summary = self.search_root_direct(
-                                    &root,
-                                    depth,
-                                    -INF,
-                                    INF,
-                                    Arc::clone(&shared),
-                                );
-                                break;
-                            }
-                            continue;
-                        }
-                        if best_score >= beta {
-                            window += window / 2;
-                            if window > 512 {
-                                summary = self.search_root_direct(
-                                    &root,
-                                    depth,
-                                    -INF,
-                                    INF,
-                                    Arc::clone(&shared),
-                                );
-                                break;
-                            }
-                            continue;
-                        }
-                        prev_score = best_score;
-                        break;
-                    }
-                } else {
-                    summary = self.search_root_direct(&root, depth, -INF, INF, Arc::clone(&shared));
-                    if !summary.lines.is_empty() {
-                        prev_score = summary.lines[0].score;
-                    }
-                }
-
-                if shared.should_stop() && depth > 1 {
-                    break;
-                }
-                if summary.lines.is_empty() {
-                    break;
-                }
-
-                let line = &summary.lines[0];
-                let elapsed = shared.elapsed();
-                let nodes = shared.global_nodes.load(AtomicOrdering::Relaxed);
-                let nps = if elapsed.is_zero() {
-                    nodes
-                } else {
-                    ((nodes as f64 / elapsed.as_secs_f64()) as u64).max(1)
-                };
-                let report = SearchReport {
-                    best_move: line.mv,
-                    ponder_move: line.pv.get(1).copied().unwrap_or(Move::NONE),
-                    score: line.score,
-                    depth,
-                    seldepth: summary.seldepth.max(depth),
-                    nodes,
-                    nps,
-                    hashfull: self.tt_hashfull(),
-                    tthits: summary.tthits,
-                    qnodes: summary.qnodes,
-                    beta_cuts: summary.beta_cuts,
-                    time: elapsed,
-                    pv: line.pv.clone(),
-                    pv_index: 1,
-                };
-                if let Some(reporter) = &limits.reporter {
-                    reporter(report.clone());
-                }
-                best = report;
-
-                let best_move_changed = best.best_move != prev_best_move;
-                prev_best_move = best.best_move;
-                if shared.root_should_stop_after_iteration(
-                    best_move_changed,
-                    last_completed_score,
-                    best.score,
-                    depth,
-                ) {
-                    break;
-                }
-                last_completed_score = best.score;
-                continue;
             }
 
             sort_root_lines(&mut root_lines);
@@ -1642,62 +1785,6 @@ impl Searcher {
         self.heuristics.lock().age();
     }
 
-    fn record_quiet_cutoff(
-        &self,
-        color: Color,
-        prev_move: Option<Move>,
-        prev_piece: Option<crate::board::Piece>,
-        prev_to: Option<crate::board::Square>,
-        prev2_piece: Option<crate::board::Piece>,
-        prev2_to: Option<crate::board::Square>,
-        pawn_key: u64,
-        ply: u8,
-        best_piece: crate::board::Piece,
-        best_move: Move,
-        searched_quiets: &[(crate::board::Piece, Move)],
-        bonus: i32,
-    ) {
-        self.heuristics.lock().record_quiet_cutoff(
-            color,
-            prev_move,
-            prev_piece,
-            prev_to,
-            prev2_piece,
-            prev2_to,
-            pawn_key,
-            ply,
-            best_piece,
-            best_move,
-            searched_quiets,
-            bonus,
-        );
-    }
-
-    fn record_capture_cutoff(
-        &self,
-        piece: crate::board::Piece,
-        best_move: Move,
-        captured: PieceKind,
-        searched_captures: &[(crate::board::Piece, Move, PieceKind)],
-        bonus: i32,
-    ) {
-        self.heuristics.lock().record_capture_cutoff(
-            piece,
-            best_move,
-            captured,
-            searched_captures,
-            bonus,
-        );
-    }
-
-    fn correction_score(&self, key: u64, color: Color) -> i32 {
-        self.heuristics.lock().correction_score(key, color)
-    }
-
-    fn update_correction(&self, key: u64, color: Color, bonus: i32) {
-        self.heuristics.lock().update_correction(key, color, bonus);
-    }
-
     fn search_root_serial(
         &self,
         position: &Position,
@@ -1776,41 +1863,6 @@ impl Searcher {
         WorkerSummary::from_context(context, lines)
     }
 
-    fn search_root_direct(
-        &self,
-        position: &Position,
-        depth: u8,
-        alpha: i32,
-        beta: i32,
-        shared: Arc<SharedSearchControl>,
-    ) -> WorkerSummary {
-        let mut context = SearchContext::new(self.clone(), shared);
-        let mut root = position.clone();
-        if let Some(network) = &self.nnue {
-            network.prepare_position(&mut root);
-        }
-        let mut pv = PvLine::new();
-        let score = negamax(
-            &mut root,
-            &mut context,
-            depth as i32,
-            alpha,
-            beta,
-            0,
-            None,
-            true,
-            &mut pv,
-        );
-        let lines = pv.first().copied().map_or_else(Vec::new, |mv| {
-            vec![RootLine {
-                mv,
-                score,
-                pv: pv.to_vec(),
-            }]
-        });
-        WorkerSummary::from_context(context, lines)
-    }
-
     fn search_root_parallel(
         &self,
         position: &Position,
@@ -1827,17 +1879,24 @@ impl Searcher {
         let completed = Arc::new(AtomicUsize::new(0));
         let shared_alpha = Arc::new(AtomicI32::new(alpha));
         let fail_high = Arc::new(AtomicBool::new(false));
+        let base_heuristics = self.heuristics.lock().clone();
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
+            for worker_id in 0..worker_count {
                 let searcher = self.clone();
                 let shared = Arc::clone(&shared);
                 let next_index = Arc::clone(&next_index);
                 let completed = Arc::clone(&completed);
                 let shared_alpha = Arc::clone(&shared_alpha);
                 let fail_high = Arc::clone(&fail_high);
+                let worker_heuristics = base_heuristics.clone();
                 handles.push(scope.spawn(move || {
-                    let mut context = SearchContext::new(searcher, shared);
+                    let mut context = SearchContext::with_heuristics(
+                        searcher,
+                        shared,
+                        worker_heuristics,
+                        worker_id == 0,
+                    );
                     let mut root = position.clone();
                     if let Some(network) = &context.searcher.nnue {
                         network.prepare_position(&mut root);
@@ -1932,16 +1991,18 @@ impl Searcher {
         })
     }
 
+    #[cfg(test)]
     fn static_eval_pair(&self, position: &mut Position) -> (i32, i32) {
         let raw = self
             .evaluate_score(position)
             .unwrap_or_else(|_| material_eval(position));
-        (raw, self.corrected_static_eval(position, raw))
-    }
-
-    fn corrected_static_eval(&self, position: &Position, raw: i32) -> i32 {
-        let corrected = raw + self.correction_score(position.key(), position.side_to_move()) / 16;
-        corrected
+        let guard = self.heuristics.lock();
+        let correction = if guard.correction_history.is_empty() {
+            0
+        } else {
+            guard.correction_score(position.key(), position.side_to_move()) / 16
+        };
+        (raw, raw + correction)
     }
 }
 
@@ -1992,7 +2053,7 @@ fn negamax(
         return if in_check {
             0
         } else {
-            context.searcher.static_eval_pair(position).1
+            static_eval_pair_for_node(position, context, None).1
         };
     }
     if in_check {
@@ -2271,7 +2332,7 @@ fn negamax(
     let pawn_key = position.pawn_hash();
     let killers = context.killer_pair(ply);
     let countermove = prev_move
-        .map(|prev| context.searcher.heuristics.lock().countermove(prev))
+        .map(|prev| context.heuristics.countermove(prev))
         .unwrap_or(Move::NONE);
     let order_context = MoveOrderContext {
         side_to_move,
@@ -2467,7 +2528,7 @@ fn negamax(
             context.beta_cuts += 1;
             if is_quiet {
                 context.store_killer(ply, mv);
-                context.searcher.record_quiet_cutoff(
+                context.heuristics.record_quiet_cutoff(
                     position.side_to_move(),
                     prev_move,
                     prev_piece,
@@ -2482,7 +2543,7 @@ fn negamax(
                     (depth * depth).max(1),
                 );
             } else if let Some(captured_kind) = captured_kind {
-                context.searcher.record_capture_cutoff(
+                context.heuristics.record_capture_cutoff(
                     move_piece,
                     mv,
                     captured_kind,
@@ -2533,7 +2594,9 @@ fn negamax(
         } else {
             bonus = bonus.max(-96);
         }
-        context.searcher.update_correction(key, side_to_move, bonus);
+        context
+            .heuristics
+            .update_correction(key, side_to_move, bonus);
     }
     best_score
 }
@@ -2582,7 +2645,7 @@ fn qsearch(
         return if in_check {
             0
         } else {
-            context.searcher.static_eval_pair(position).1
+            static_eval_pair_for_node(position, context, None).1
         };
     }
     let tt_depth = if in_check || checks_left > 0 {
@@ -2863,9 +2926,13 @@ fn static_eval_pair_for_node(
     tt_eval: Option<i32>,
 ) -> (i32, i32) {
     if let Some(raw) = tt_eval {
-        return (raw, context.searcher.corrected_static_eval(position, raw));
+        return (raw, context.corrected_static_eval(position, raw));
     }
-    context.searcher.static_eval_pair(position)
+    let raw = context
+        .searcher
+        .evaluate_score(position)
+        .unwrap_or_else(|_| material_eval(position));
+    (raw, context.corrected_static_eval(position, raw))
 }
 
 fn order_moves(
@@ -2882,7 +2949,7 @@ fn order_moves(
     let side = position.side_to_move();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
     let pawn_key = position.pawn_hash();
-    let heuristics = context.searcher.heuristics.lock();
+    let heuristics = &context.heuristics;
     let countermove = position
         .last_move()
         .map(|prev| heuristics.countermove(prev))
@@ -3045,7 +3112,7 @@ fn order_captures_with_see(
         out.push((mv, see_score));
         return out;
     }
-    let heuristics = context.searcher.heuristics.lock();
+    let heuristics = &context.heuristics;
     let mut scored: SmallVec<[(Move, i32, i32); 32]> = moves
         .into_iter()
         .map(|mv| {
@@ -3190,8 +3257,11 @@ fn normalize_option_name(name: &str) -> String {
         .join(" ")
 }
 
-fn update_history_entry(entry: &mut i32, bonus: i32) {
-    *entry += bonus - (*entry * bonus.abs() / MAX_HISTORY);
+#[inline(always)]
+fn update_history_entry(entry: &mut i16, bonus: i32) {
+    let bonus = bonus.clamp(-MAX_HISTORY, MAX_HISTORY);
+    let cur = i32::from(*entry);
+    *entry = (cur + bonus - (cur * bonus.abs() / MAX_HISTORY)) as i16;
 }
 
 fn correction_index(key: u64) -> usize {
@@ -3633,6 +3703,7 @@ mod tests {
 
         let shared = Arc::new(SharedSearchControl {
             stopper: SearchStopper::default(),
+            internal_stop: AtomicBool::new(false),
             start: Instant::now(),
             soft_limit: Some(Duration::ZERO),
             hard_limit: None,
@@ -3742,6 +3813,7 @@ mod tests {
             searcher.clone(),
             Arc::new(SharedSearchControl {
                 stopper: SearchStopper::default(),
+                internal_stop: AtomicBool::new(false),
                 start: Instant::now(),
                 soft_limit: None,
                 hard_limit: None,
@@ -4041,7 +4113,7 @@ mod tests {
             } else {
                 nonmates += 1;
                 searcher.heuristics.lock().history[history_index(position.side_to_move(), mv)] =
-                    MAX_HISTORY;
+                    MAX_HISTORY as i16;
             }
         }
         assert!(nonmates >= min_nonmates);
