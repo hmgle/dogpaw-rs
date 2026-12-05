@@ -25,14 +25,17 @@ impl Bitboard {
         Self::ONE.shl(square.index() as u32)
     }
 
+    #[inline(always)]
     pub(crate) fn from_square(square: Square) -> Self {
         Self::square(square)
     }
 
+    #[inline(always)]
     pub(crate) fn as_u128(self) -> u128 {
         (u128::from(self.hi) << 64) | u128::from(self.lo)
     }
 
+    #[inline(always)]
     pub(crate) fn from_u128(value: u128) -> Self {
         Self {
             lo: value as u64,
@@ -40,10 +43,12 @@ impl Bitboard {
         }
     }
 
+    #[inline(always)]
     pub(crate) const fn is_empty(self) -> bool {
         self.lo == 0 && self.hi == 0
     }
 
+    #[inline(always)]
     pub(crate) const fn contains(self, square: Square) -> bool {
         let index = square.index();
         if index < 64 {
@@ -51,20 +56,6 @@ impl Bitboard {
         } else {
             (self.hi & (1_u64 << (index - 64))) != 0
         }
-    }
-
-    pub(crate) fn pop_lsb(&mut self) -> Option<Square> {
-        if self.lo != 0 {
-            let index = self.lo.trailing_zeros();
-            self.lo &= self.lo - 1;
-            return Some(Square::from_index(index as u8));
-        }
-        if self.hi != 0 {
-            let index = self.hi.trailing_zeros();
-            self.hi &= self.hi - 1;
-            return Some(Square::from_index((index + 64) as u8));
-        }
-        None
     }
 
     fn popcount(self) -> u32 {
@@ -174,6 +165,7 @@ struct Magic {
 }
 
 impl Magic {
+    #[inline(always)]
     fn index(self, occupied: Bitboard) -> usize {
         ((occupied & self.mask)
             .wrapping_mul(self.magic)
@@ -226,34 +218,92 @@ pub(crate) fn occupied_from_board(board: &[Option<Piece>; BOARD_LEN]) -> Bitboar
     occupied
 }
 
+#[inline(always)]
 pub(crate) fn rook_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic_attacks(PieceTypeMagic::Rook, square, occupied)
+    let tables = tables();
+    magic_lookup(&tables.rook_magics, &tables.rook_table, square, occupied)
 }
 
+#[inline(always)]
 pub(crate) fn cannon_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic_attacks(PieceTypeMagic::Cannon, square, occupied)
+    let tables = tables();
+    magic_lookup(
+        &tables.cannon_magics,
+        &tables.cannon_table,
+        square,
+        occupied,
+    )
 }
 
+#[inline(always)]
 pub(crate) fn bishop_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic_attacks(PieceTypeMagic::Bishop, square, occupied)
+    let tables = tables();
+    magic_lookup(
+        &tables.bishop_magics,
+        &tables.bishop_table,
+        square,
+        occupied,
+    )
 }
 
+#[inline(always)]
 pub(crate) fn knight_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic_attacks(PieceTypeMagic::Knight, square, occupied)
+    let tables = tables();
+    magic_lookup(
+        &tables.knight_magics,
+        &tables.knight_table,
+        square,
+        occupied,
+    )
 }
 
+#[inline(always)]
 pub(crate) fn knight_to_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic_attacks(PieceTypeMagic::KnightTo, square, occupied)
+    let tables = tables();
+    magic_lookup(
+        &tables.knight_to_magics,
+        &tables.knight_to_table,
+        square,
+        occupied,
+    )
 }
 
+#[inline(always)]
+pub(crate) fn rook_pseudo_attacks(square: Square) -> Bitboard {
+    tables().pseudo[PieceTypeMagic::Rook as usize][square.index()]
+}
+
+#[inline(always)]
+pub(crate) fn bishop_pseudo_attacks(square: Square) -> Bitboard {
+    tables().pseudo[PieceTypeMagic::Bishop as usize][square.index()]
+}
+
+#[inline(always)]
+pub(crate) fn knight_pseudo_attacks(square: Square) -> Bitboard {
+    tables().pseudo[PieceTypeMagic::Knight as usize][square.index()]
+}
+
+#[inline(always)]
+pub(crate) fn knight_to_leg_mask(square: Square) -> Bitboard {
+    tables().knight_to_magics[square.index()].mask
+}
+
+#[inline(always)]
 pub(crate) fn king_attacks(square: Square) -> Bitboard {
     tables().pseudo[PieceTypeMagic::King as usize][square.index()]
 }
 
+#[inline(always)]
 pub(crate) fn advisor_attacks(square: Square) -> Bitboard {
     tables().pseudo[PieceTypeMagic::Advisor as usize][square.index()]
 }
 
+#[inline(always)]
+pub(crate) fn pawn_attacks(color: Color, square: Square) -> Bitboard {
+    tables().pawn_attacks[color.index()][square.index()]
+}
+
+#[inline(always)]
 pub(crate) fn pawn_attacks_to(color: Color, square: Square) -> Bitboard {
     tables().pawn_attacks_to[color.index()][square.index()]
 }
@@ -262,22 +312,7 @@ pub(crate) fn warmup() {
     let _ = tables();
 }
 
-fn magic_attacks(piece: PieceTypeMagic, square: Square, occupied: Bitboard) -> Bitboard {
-    let tables = tables();
-    let (magic, table) = match piece {
-        PieceTypeMagic::Rook => (tables.rook_magics[square.index()], &tables.rook_table),
-        PieceTypeMagic::Cannon => (tables.cannon_magics[square.index()], &tables.cannon_table),
-        PieceTypeMagic::Bishop => (tables.bishop_magics[square.index()], &tables.bishop_table),
-        PieceTypeMagic::Knight => (tables.knight_magics[square.index()], &tables.knight_table),
-        PieceTypeMagic::KnightTo => (
-            tables.knight_to_magics[square.index()],
-            &tables.knight_to_table,
-        ),
-        _ => unreachable!("piece is not magic-backed"),
-    };
-    table[magic.offset + magic.index(occupied)]
-}
-
+#[inline(always)]
 fn tables() -> &'static MagicTables {
     TABLES.get_or_init(MagicTables::new)
 }
@@ -441,6 +476,7 @@ fn init_magics(
     }
 }
 
+#[inline(always)]
 fn magic_lookup(
     magics: &[Magic; BOARD_LEN],
     table: &[Bitboard],

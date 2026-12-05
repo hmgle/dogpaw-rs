@@ -3645,7 +3645,7 @@ mod tests {
         let mut searcher = Searcher::without_default_network();
         searcher.set_option("Threads", "2").unwrap();
 
-        let mut position = Position::default();
+        let position = Position::default();
         let root_lines = position
             .generate_legal_moves_mut(false)
             .into_iter()
