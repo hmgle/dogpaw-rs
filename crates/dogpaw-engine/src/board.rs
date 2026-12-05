@@ -2250,7 +2250,21 @@ impl Position {
     }
 
     fn piece_can_move_to_square(&self, piece: Piece, from: Square, target: Square) -> bool {
+        let target_bit = square_bb(target);
         match piece.kind {
+            PieceKind::Pawn => {
+                (attacks::pawn_attacks(piece.color, from).as_u128() & target_bit) != 0
+            }
+            PieceKind::Advisor => (attacks::advisor_attacks(from).as_u128() & target_bit) != 0,
+            PieceKind::Bishop => {
+                (attacks::bishop_pseudo_attacks(from).as_u128() & target_bit) != 0
+                    && (attacks::bishop_attacks(from, self.occupied).as_u128() & target_bit) != 0
+            }
+            PieceKind::Knight => {
+                (attacks::knight_pseudo_attacks(from).as_u128() & target_bit) != 0
+                    && (attacks::knight_attacks(from, self.occupied).as_u128() & target_bit) != 0
+            }
+            PieceKind::Rook => self.rook_attacks(from, target),
             PieceKind::Cannon => {
                 self.same_line(from, target)
                     && if self.piece_at(target).is_some() {
@@ -2259,7 +2273,13 @@ impl Position {
                         self.clear_line(from, target)
                     }
             }
-            _ => self.piece_attacks_square(piece, from, target),
+            PieceKind::King => {
+                (attacks::king_attacks(from).as_u128() & target_bit) != 0
+                    || (from.file() == target.file()
+                        && self.clear_line(from, target)
+                        && self.board[target.index()]
+                            == Some(Piece::new(piece.color.opposite(), PieceKind::King)))
+            }
         }
     }
 

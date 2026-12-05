@@ -30,9 +30,7 @@ const CORRECTION_HISTORY_SIZE: usize = 16_384;
 const LOW_PLY_HISTORY_SIZE: usize = 6;
 const PAWN_HISTORY_SIZE: usize = 512;
 const TT_CLUSTER_SIZE: usize = 4;
-const TT_SHARD_COUNT: usize = 64;
 const TT_EXACT_REPLACE_DEPTH_MARGIN: i16 = 2;
-const ENABLE_SINGULAR_EXTENSION: bool = true;
 const TT_QSEARCH_NO_CHECKS_DEPTH: i16 = -1;
 const TT_QSEARCH_CHECKS_DEPTH: i16 = 0;
 const QSEARCH_CHECK_BUDGET: u8 = 1;
@@ -197,9 +195,7 @@ impl SharedTranspositionTable {
     fn new(hash_mb: usize) -> Self {
         let bytes = hash_mb.max(1) * 1024 * 1024;
         let entry_size = size_of::<TTCluster>().max(1);
-        let mut count = (bytes / entry_size).max(TT_SHARD_COUNT);
-        count = round_down_power_of_two(count);
-        count = count.max(TT_SHARD_COUNT);
+        let count = round_down_power_of_two((bytes / entry_size).max(64)).max(64);
         let clusters = (0..count).map(|_| TTCluster::default()).collect();
         Self {
             clusters,
@@ -2413,7 +2409,6 @@ fn negamax(
 
         let mut extension = 0;
         if mv == tt_move
-            && ENABLE_SINGULAR_EXTENSION
             && !in_singular
             && !root_node
             && !in_check

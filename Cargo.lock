@@ -30,7 +30,6 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 name = "dogpaw-engine"
 version = "0.2.1"
 dependencies = [
- "anyhow",
  "js-sys",
  "parking_lot",
  "serde",
