@@ -297,8 +297,6 @@ pub(crate) struct Undo {
     prev_pawn_key: u64,
     prev_occupied: attacks::Bitboard,
     prev_plies_from_null: u16,
-    prev_piece_counts: [[u8; 7]; 2],
-    prev_king_sq: [Square; 2],
     gave_check: bool,
 }
 
@@ -521,6 +519,10 @@ impl Position {
         self.pawn_key
     }
 
+    pub(crate) fn occupied_count(&self) -> usize {
+        self.occupied.as_u128().count_ones() as usize
+    }
+
     pub(crate) fn nnue_state(&self) -> &NnueAccumulatorState {
         &self.nnue_states[self.nnue_ply]
     }
@@ -612,40 +614,55 @@ impl Position {
         let own_bb = self.occupied_by_color[side.index()];
         let enemy_bb = self.occupied_by_color[side.opposite().index()];
         let target_mask = !own_bb;
-        let mut pieces = own_bb;
-        while pieces != 0 {
-            let index = pieces.trailing_zeros() as usize;
-            pieces &= pieces - 1;
-            let from = Square::from_index(index as u8);
-            let piece = self.board[index].expect("occupied piece");
-            let mut targets = match piece.kind {
-                PieceKind::Rook => attacks::rook_attacks(from, occupied).as_u128() & target_mask,
-                PieceKind::Cannon => {
-                    (attacks::rook_attacks(from, occupied).as_u128() & !occupied_u128)
-                        | (attacks::cannon_attacks(from, occupied).as_u128() & enemy_bb)
-                }
-                PieceKind::Knight => {
-                    attacks::knight_attacks(from, occupied).as_u128() & target_mask
-                }
-                PieceKind::Bishop => {
-                    attacks::bishop_attacks(from, occupied).as_u128() & target_mask
-                }
-                PieceKind::Advisor => attacks::advisor_attacks(from).as_u128() & target_mask,
-                PieceKind::Pawn => attacks::pawn_attacks(side, from).as_u128() & target_mask,
-                PieceKind::King => {
-                    let mut mask = attacks::king_attacks(from).as_u128() & target_mask;
-                    let enemy_king = self.king_sq[side.opposite().index()];
-                    if enemy_king.file() == from.file() && self.clear_line(from, enemy_king) {
-                        mask |= square_bb(enemy_king);
+        // Check L1-table pieces first (Pawn/Advisor/King) so 99% of nodes avoid
+        // touching the large magic tables when confirming non-stalemate.
+        const CHECK_ORDER: [PieceKind; 7] = [
+            PieceKind::Pawn,
+            PieceKind::Advisor,
+            PieceKind::King,
+            PieceKind::Bishop,
+            PieceKind::Knight,
+            PieceKind::Rook,
+            PieceKind::Cannon,
+        ];
+        for kind in CHECK_ORDER {
+            let mut pieces = self.piece_bitboard(side, kind);
+            while pieces != 0 {
+                let index = pieces.trailing_zeros() as usize;
+                pieces &= pieces - 1;
+                let from = Square::from_index(index as u8);
+                let piece = Piece::new(side, kind);
+                let mut targets = match kind {
+                    PieceKind::Pawn => attacks::pawn_attacks(side, from).as_u128() & target_mask,
+                    PieceKind::Advisor => attacks::advisor_attacks(from).as_u128() & target_mask,
+                    PieceKind::King => {
+                        let mut mask = attacks::king_attacks(from).as_u128() & target_mask;
+                        let enemy_king = self.king_sq[side.opposite().index()];
+                        if enemy_king.file() == from.file() && self.clear_line(from, enemy_king) {
+                            mask |= square_bb(enemy_king);
+                        }
+                        mask
                     }
-                    mask
-                }
-            };
-            while targets != 0 {
-                let to = Square::from_index(targets.trailing_zeros() as u8);
-                targets &= targets - 1;
-                if self.is_pseudo_legal_move_legal(Move::new(from, to), piece) {
-                    return true;
+                    PieceKind::Bishop => {
+                        attacks::bishop_attacks(from, occupied).as_u128() & target_mask
+                    }
+                    PieceKind::Knight => {
+                        attacks::knight_attacks(from, occupied).as_u128() & target_mask
+                    }
+                    PieceKind::Rook => {
+                        attacks::rook_attacks(from, occupied).as_u128() & target_mask
+                    }
+                    PieceKind::Cannon => {
+                        (attacks::rook_attacks(from, occupied).as_u128() & !occupied_u128)
+                            | (attacks::cannon_attacks(from, occupied).as_u128() & enemy_bb)
+                    }
+                };
+                while targets != 0 {
+                    let to = Square::from_index(targets.trailing_zeros() as u8);
+                    targets &= targets - 1;
+                    if self.is_pseudo_legal_move_legal(Move::new(from, to), piece) {
+                        return true;
+                    }
                 }
             }
         }
@@ -701,8 +718,6 @@ impl Position {
             prev_pawn_key: self.pawn_key,
             prev_occupied: self.occupied,
             prev_plies_from_null: self.plies_from_null,
-            prev_piece_counts: self.piece_counts,
-            prev_king_sq: self.king_sq,
             gave_check: false,
         };
 
@@ -776,8 +791,12 @@ impl Position {
         self.piece_bb[undo.moved.color.index()][undo.moved.kind.index()] &= !to_piece_bb;
         self.piece_bb[undo.moved.color.index()][undo.moved.kind.index()] |= from_piece_bb;
         if let Some(captured) = undo.captured {
+            self.piece_counts[captured.color.index()][captured.kind.index()] += 1;
             self.occupied_by_color[captured.color.index()] |= to_piece_bb;
             self.piece_bb[captured.color.index()][captured.kind.index()] |= to_piece_bb;
+        }
+        if undo.moved.kind == PieceKind::King {
+            self.king_sq[undo.moved.color.index()] = undo.mv.from();
         }
         self.halfmove_clock = undo.prev_halfmove_clock;
         self.fullmove_number = undo.prev_fullmove_number;
@@ -785,8 +804,6 @@ impl Position {
         self.pawn_key = undo.prev_pawn_key;
         self.occupied = undo.prev_occupied;
         self.plies_from_null = undo.prev_plies_from_null;
-        self.piece_counts = undo.prev_piece_counts;
-        self.king_sq = undo.prev_king_sq;
         debug_assert!(self.nnue_ply > 0);
         self.nnue_ply -= 1;
         Some(undo.mv)

@@ -610,7 +610,6 @@ struct MoveEntry {
     mv: Move,
     piece: Piece,
     captured_kind: Option<PieceKind>,
-    gives_check: bool,
     quiet_score: i32,
     capture_score: i32,
     see_score: i32,
@@ -658,7 +657,7 @@ impl MainMovePicker {
 
         if !tt_move.is_none() && position.is_legal(tt_move) {
             picker.tt_move = tt_move;
-            picker.push_tt_move(position, tt_move, context, order_context);
+            picker.push_tt_move(position, tt_move, order_context);
         }
         picker
     }
@@ -696,20 +695,22 @@ impl MainMovePicker {
         Some(entry)
     }
 
-    fn push_tt_move(
-        &mut self,
-        position: &Position,
-        mv: Move,
-        context: &SearchContext,
-        order_context: &MoveOrderContext,
-    ) {
-        self.moves.push(main_move_entry(
-            position,
+    fn push_tt_move(&mut self, position: &Position, mv: Move, order_context: &MoveOrderContext) {
+        let piece = position.piece_at(mv.from()).expect("tt move piece");
+        let captured_kind = position.piece_at(mv.to()).map(|captured| captured.kind);
+        self.moves.push(MoveEntry {
             mv,
-            mv,
-            &context.heuristics,
-            order_context,
-        ));
+            piece,
+            captured_kind,
+            quiet_score: 0,
+            capture_score: 0,
+            see_score: 0,
+            special_quiet: captured_kind.is_none()
+                && (mv == order_context.killers[0]
+                    || mv == order_context.killers[1]
+                    || mv == order_context.countermove),
+            order_score: 100_000,
+        });
     }
 
     fn push_ordered(
@@ -725,9 +726,19 @@ impl MainMovePicker {
             return;
         }
 
+        let mut cached_from: Option<(Square, i32)> = None;
         let mut entries = moves
             .into_iter()
-            .map(|mv| main_move_entry(position, mv, tt_move, &context.heuristics, order_context))
+            .map(|mv| {
+                main_move_entry(
+                    position,
+                    mv,
+                    tt_move,
+                    &context.heuristics,
+                    order_context,
+                    &mut cached_from,
+                )
+            })
             .collect::<SmallVec<[_; 128]>>();
         if entries.len() > 1 {
             entries.sort_by_key(|entry| Reverse(entry.order_score));
@@ -2328,7 +2339,7 @@ fn negamax(
         let move_piece = entry.piece;
         let captured_kind = entry.captured_kind;
         let is_quiet = captured_kind.is_none();
-        let gives_check = entry.gives_check;
+        let gives_check = position.gives_check(mv);
         let quiet_score = entry.quiet_score;
         let capture_score = entry.capture_score;
         let special_quiet = entry.special_quiet;
@@ -2986,17 +2997,24 @@ fn order_moves(
                 + heuristics.pawn_history_score(pawn_key, moved, *mv) * 2;
             // Keep tactical safety independent of learned history: otherwise LMR can give a
             // hanging high-value move an artificially shallow search and promote it into the TT.
+            // Pawns (value 80) can never be attacked by a cheaper piece (min SEE attacker is 100).
             let mover_value = piece_value(moved.kind);
-            let from_least = position.least_attacker_value(mv.from(), side.opposite());
-            let to_least = position.least_attacker_value_after_move(mv.to(), side.opposite(), *mv);
-            if to_least != 0 && to_least < mover_value {
-                score -= 96;
-            }
-            if from_least != 0
-                && from_least < mover_value
-                && (to_least == 0 || to_least >= mover_value)
-            {
-                score += 128;
+            if mover_value > 100 {
+                let from_least = position.least_attacker_value(mv.from(), side.opposite());
+                let to_least = if moved.kind == PieceKind::King {
+                    0
+                } else {
+                    position.least_attacker_value_after_move(mv.to(), side.opposite(), *mv)
+                };
+                if to_least != 0 && to_least < mover_value {
+                    score -= 96;
+                }
+                if from_least != 0
+                    && from_least < mover_value
+                    && (to_least == 0 || to_least >= mover_value)
+                {
+                    score += 128;
+                }
             }
         }
         -score
@@ -3009,10 +3027,10 @@ fn main_move_entry(
     tt_move: Move,
     heuristics: &SearchHeuristics,
     order_context: &MoveOrderContext,
+    cached_from: &mut Option<(Square, i32)>,
 ) -> MoveEntry {
     let piece = position.piece_at(mv.from()).expect("move piece");
     let captured_kind = position.piece_at(mv.to()).map(|captured| captured.kind);
-    let gives_check = position.gives_check(mv);
     let mut quiet_score = 0;
     let mut capture_score = 0;
     let mut see_score = 0;
@@ -3059,20 +3077,32 @@ fn main_move_entry(
         order_score += quiet_score;
 
         // This is also used by the staged main picker, not only the fallback sorter above.
+        // Pawns (value 80) can never be attacked by a cheaper piece (min SEE attacker is 100).
         let mover_value = piece_value(piece.kind);
-        let from_least =
-            position.least_attacker_value(mv.from(), order_context.side_to_move.opposite());
-        let to_least = position.least_attacker_value_after_move(
-            mv.to(),
-            order_context.side_to_move.opposite(),
-            mv,
-        );
-        if to_least != 0 && to_least < mover_value {
-            order_score -= 96;
-        }
-        if from_least != 0 && from_least < mover_value && (to_least == 0 || to_least >= mover_value)
-        {
-            order_score += 128;
+        if mover_value > 100 {
+            let enemy = order_context.side_to_move.opposite();
+            let from_least = match *cached_from {
+                Some((sq, val)) if sq == mv.from() => val,
+                _ => {
+                    let val = position.least_attacker_value(mv.from(), enemy);
+                    *cached_from = Some((mv.from(), val));
+                    val
+                }
+            };
+            let to_least = if piece.kind == PieceKind::King {
+                0
+            } else {
+                position.least_attacker_value_after_move(mv.to(), enemy, mv)
+            };
+            if to_least != 0 && to_least < mover_value {
+                order_score -= 96;
+            }
+            if from_least != 0
+                && from_least < mover_value
+                && (to_least == 0 || to_least >= mover_value)
+            {
+                order_score += 128;
+            }
         }
     }
 
@@ -3080,7 +3110,6 @@ fn main_move_entry(
         mv,
         piece,
         captured_kind,
-        gives_check,
         quiet_score,
         capture_score,
         see_score,

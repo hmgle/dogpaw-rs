@@ -760,32 +760,34 @@ mod avx2 {
     ) -> i32 {
         let ones16 = _mm256_set1_epi16(1);
 
-        // Hidden 1: 1024 u8 -> 16 i32 (sparse 4-byte chunk skip)
+        // Hidden 1: 1024 u8 -> 16 i32 (branchless AVX2 movemask non-zero chunk scan)
+        let zero = _mm256_setzero_si256();
         let mut acc0 =
             unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr() as *const __m256i) };
         let mut acc1 =
             unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr().add(8) as *const __m256i) };
+        let in_u32_ptr = input.as_ptr() as *const u32;
         let w1_ptr = layer.hidden1.weights_packed_4x8.as_ptr();
-        for chunk in 0..(NNUE_COMBINED_FEATURE_DIMS / 4) {
-            let offset = chunk * 4;
-            let raw = u32::from_ne_bytes([
-                input[offset],
-                input[offset + 1],
-                input[offset + 2],
-                input[offset + 3],
-            ]);
-            if raw == 0 {
-                continue;
-            }
-            let in4 = _mm256_set1_epi32(raw as i32);
-            let w_off = chunk * NNUE_HIDDEN1_DIMS * 4;
-            unsafe {
-                let w0 = _mm256_loadu_si256(w1_ptr.add(w_off) as *const __m256i);
-                let w1 = _mm256_loadu_si256(w1_ptr.add(w_off + 32) as *const __m256i);
-                let p0 = _mm256_maddubs_epi16(in4, w0);
-                let p1 = _mm256_maddubs_epi16(in4, w1);
-                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones16));
-                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones16));
+        for block in 0..(NNUE_COMBINED_FEATURE_DIMS / 32) {
+            let v = unsafe { _mm256_loadu_si256(input.as_ptr().add(block * 32) as *const __m256i) };
+            let eq_zero = _mm256_cmpeq_epi32(v, zero);
+            let mut nnz_mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(eq_zero))) & 0xff;
+            let base_chunk = block * 8;
+            while nnz_mask != 0 {
+                let bit = nnz_mask.trailing_zeros() as usize;
+                nnz_mask &= nnz_mask - 1;
+                let chunk = base_chunk + bit;
+                let raw = unsafe { *in_u32_ptr.add(chunk) };
+                let in4 = _mm256_set1_epi32(raw as i32);
+                let w_off = chunk * NNUE_HIDDEN1_DIMS * 4;
+                unsafe {
+                    let w0 = _mm256_loadu_si256(w1_ptr.add(w_off) as *const __m256i);
+                    let w1 = _mm256_loadu_si256(w1_ptr.add(w_off + 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(in4, w0);
+                    let p1 = _mm256_maddubs_epi16(in4, w1);
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones16));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones16));
+                }
             }
         }
         let mut hidden1_raw = [0_i32; NNUE_HIDDEN1_DIMS];
@@ -927,12 +929,9 @@ fn clipped_relu<const N: usize>(input: &[i32; N], out: &mut [u8; N]) {
     }
 }
 
+#[inline(always)]
 fn bucket_for_position(position: &Position) -> usize {
-    let total_pieces = position
-        .piece_counts()
-        .iter()
-        .map(|side| side.iter().map(|count| *count as usize).sum::<usize>())
-        .sum::<usize>();
+    let total_pieces = position.occupied_count();
     if total_pieces == 0 {
         return 0;
     }
