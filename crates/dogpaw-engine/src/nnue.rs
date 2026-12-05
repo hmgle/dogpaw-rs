@@ -22,24 +22,38 @@ const NNUE_MAX_PIECES: usize = 32;
 const NNUE_HIDDEN1_DIMS: usize = 16;
 const NNUE_HIDDEN2_DIMS: usize = 32;
 
+#[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub(crate) struct NnueAccumulatorState {
-    pub(crate) network_id: u64,
-    pub(crate) computed: [bool; 2],
     pub(crate) accumulation: [[i16; NNUE_TRANSFORMED_FEATURE_DIMS]; 2],
     pub(crate) psqt: [[i32; NNUE_PSQT_BUCKETS]; 2],
+    pub(crate) network_id: u64,
+    pub(crate) computed: [bool; 2],
 }
 
 impl Default for NnueAccumulatorState {
     fn default() -> Self {
         Self {
-            network_id: 0,
-            computed: [false; 2],
             accumulation: [[0; NNUE_TRANSFORMED_FEATURE_DIMS]; 2],
             psqt: [[0; NNUE_PSQT_BUCKETS]; 2],
+            network_id: 0,
+            computed: [false; 2],
         }
     }
 }
+
+#[repr(C, align(64))]
+#[derive(Debug, Clone)]
+struct AlignedFeatureRow([i16; NNUE_TRANSFORMED_FEATURE_DIMS]);
+
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+struct AlignedPsqtRow([i32; NNUE_PSQT_BUCKETS]);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+struct AlignedI8Block([i8; 64]);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NnueError {
@@ -94,9 +108,9 @@ pub(crate) struct NnueEvaluation {
 
 #[derive(Debug, Clone)]
 struct FeatureTransformer {
-    biases: Vec<i16>,
-    weights: Vec<i16>,
-    psqt_weights: Vec<i32>,
+    biases: AlignedFeatureRow,
+    weights: Vec<AlignedFeatureRow>,
+    psqt_weights: Vec<AlignedPsqtRow>,
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +122,7 @@ struct AffineLayer {
     weights: Vec<i8>,
     weights_by_input: Vec<i8>,
     #[cfg(target_arch = "x86_64")]
-    weights_packed_4x8: Vec<i8>,
+    weights_packed_4x8: Vec<AlignedI8Block>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,11 +186,31 @@ impl NnueNetwork {
             return Err(NnueError::UnexpectedTransformerHash(transformer_hash));
         }
 
+        let raw_biases = reader.read_i16_vec(NNUE_TRANSFORMED_FEATURE_DIMS)?;
+        let mut biases_arr = [0_i16; NNUE_TRANSFORMED_FEATURE_DIMS];
+        biases_arr.copy_from_slice(&raw_biases);
+
+        let raw_weights =
+            reader.read_i16_vec(NNUE_TRANSFORMED_FEATURE_DIMS * NNUE_FEATURE_DIMENSIONS)?;
+        let mut weights = Vec::with_capacity(NNUE_FEATURE_DIMENSIONS);
+        for chunk in raw_weights.chunks_exact(NNUE_TRANSFORMED_FEATURE_DIMS) {
+            let mut row = [0_i16; NNUE_TRANSFORMED_FEATURE_DIMS];
+            row.copy_from_slice(chunk);
+            weights.push(AlignedFeatureRow(row));
+        }
+
+        let raw_psqt = reader.read_i32_vec(NNUE_FEATURE_DIMENSIONS * NNUE_PSQT_BUCKETS)?;
+        let mut psqt_weights = Vec::with_capacity(NNUE_FEATURE_DIMENSIONS);
+        for chunk in raw_psqt.chunks_exact(NNUE_PSQT_BUCKETS) {
+            let mut row = [0_i32; NNUE_PSQT_BUCKETS];
+            row.copy_from_slice(chunk);
+            psqt_weights.push(AlignedPsqtRow(row));
+        }
+
         let transformer = FeatureTransformer {
-            biases: reader.read_i16_vec(NNUE_TRANSFORMED_FEATURE_DIMS)?,
-            weights: reader
-                .read_i16_vec(NNUE_TRANSFORMED_FEATURE_DIMS * NNUE_FEATURE_DIMENSIONS)?,
-            psqt_weights: reader.read_i32_vec(NNUE_FEATURE_DIMENSIONS * NNUE_PSQT_BUCKETS)?,
+            biases: AlignedFeatureRow(biases_arr),
+            weights,
+            psqt_weights,
         };
 
         let mut buckets = Vec::with_capacity(NNUE_NETWORK_BUCKETS);
@@ -266,7 +300,6 @@ impl NnueNetwork {
         self.ensure_state(position);
 
         let bucket = bucket_for_position(position);
-        let mut input = [0_u8; NNUE_COMBINED_FEATURE_DIMS];
         let state = position.nnue_state();
         let (first_idx, second_idx) = if position.side_to_move() == Color::White {
             (Color::White.index(), Color::Black.index())
@@ -276,18 +309,13 @@ impl NnueNetwork {
         debug_assert!(
             state.network_id == self.id && state.computed[first_idx] && state.computed[second_idx]
         );
-        self.transform_slice(
-            &state.accumulation[first_idx],
-            &mut input[..NNUE_TRANSFORMED_FEATURE_DIMS],
-        );
-        self.transform_slice(
-            &state.accumulation[second_idx],
-            &mut input[NNUE_TRANSFORMED_FEATURE_DIMS..],
-        );
         let psqt = (state.psqt[first_idx][bucket] - state.psqt[second_idx][bucket]) / 2;
-
         let layer = &self.buckets[bucket];
-        let positional = self.forward_layers(&input, layer);
+        let positional = self.evaluate_layers(
+            &state.accumulation[first_idx],
+            &state.accumulation[second_idx],
+            layer,
+        );
         Ok(NnueEvaluation {
             bucket,
             psqt,
@@ -295,17 +323,21 @@ impl NnueNetwork {
         })
     }
 
-    fn forward_layers(
+    fn evaluate_layers(
         &self,
-        input: &[u8; NNUE_COMBINED_FEATURE_DIMS],
+        first_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        second_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         layer: &BucketNetwork,
     ) -> i32 {
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
-            return unsafe { avx2::forward_layers_avx2(input, layer) };
+            return unsafe { avx2::evaluate_layers_avx2(first_acc, second_acc, layer) };
         }
-        forward_layers_scalar(input, layer)
+        let mut input = [0_u8; NNUE_COMBINED_FEATURE_DIMS];
+        transform_slice_scalar(first_acc, &mut input[..NNUE_TRANSFORMED_FEATURE_DIMS]);
+        transform_slice_scalar(second_acc, &mut input[NNUE_TRANSFORMED_FEATURE_DIMS..]);
+        forward_layers_scalar(&input, layer)
     }
 
     /// Prepare the position's accumulator before a search starts.
@@ -314,16 +346,6 @@ impl NnueNetwork {
     /// incrementally instead of rebuilding both perspectives from scratch.
     pub(crate) fn prepare_position(&self, position: &mut Position) {
         self.ensure_state(position);
-    }
-
-    fn transform_slice(&self, src: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS], out: &mut [u8]) {
-        #[cfg(target_arch = "x86_64")]
-        if self.use_avx2 {
-            // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
-            unsafe { avx2::transform_slice_avx2(src, out) };
-            return;
-        }
-        transform_slice_scalar(src, out);
     }
 
     fn ensure_state(&self, position: &mut Position) {
@@ -412,7 +434,7 @@ impl NnueNetwork {
         state: &mut NnueAccumulatorState,
     ) {
         let idx = perspective.index();
-        state.accumulation[idx].copy_from_slice(&self.transformer.biases);
+        state.accumulation[idx].copy_from_slice(&self.transformer.biases.0);
         state.psqt[idx] = [0; NNUE_PSQT_BUCKETS];
 
         let oriented_king = orient_square(perspective, king_sq);
@@ -452,10 +474,8 @@ impl NnueNetwork {
         psqt: &mut [i32; NNUE_PSQT_BUCKETS],
         index: usize,
     ) {
-        let w = &self.transformer.weights
-            [index * NNUE_TRANSFORMED_FEATURE_DIMS..(index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
-        let pw = &self.transformer.psqt_weights
-            [index * NNUE_PSQT_BUCKETS..(index + 1) * NNUE_PSQT_BUCKETS];
+        let w = &self.transformer.weights[index].0;
+        let pw = &self.transformer.psqt_weights[index].0;
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
@@ -481,20 +501,14 @@ impl NnueNetwork {
         to_index: usize,
         cap_index: Option<usize>,
     ) {
-        let wf = &self.transformer.weights[from_index * NNUE_TRANSFORMED_FEATURE_DIMS
-            ..(from_index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
-        let wt = &self.transformer.weights[to_index * NNUE_TRANSFORMED_FEATURE_DIMS
-            ..(to_index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
-        let pf = &self.transformer.psqt_weights
-            [from_index * NNUE_PSQT_BUCKETS..(from_index + 1) * NNUE_PSQT_BUCKETS];
-        let pt = &self.transformer.psqt_weights
-            [to_index * NNUE_PSQT_BUCKETS..(to_index + 1) * NNUE_PSQT_BUCKETS];
+        let wf = &self.transformer.weights[from_index].0;
+        let wt = &self.transformer.weights[to_index].0;
+        let pf = &self.transformer.psqt_weights[from_index].0;
+        let pt = &self.transformer.psqt_weights[to_index].0;
 
         if let Some(cap) = cap_index {
-            let wc = &self.transformer.weights
-                [cap * NNUE_TRANSFORMED_FEATURE_DIMS..(cap + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
-            let pc = &self.transformer.psqt_weights
-                [cap * NNUE_PSQT_BUCKETS..(cap + 1) * NNUE_PSQT_BUCKETS];
+            let wc = &self.transformer.weights[cap].0;
+            let pc = &self.transformer.psqt_weights[cap].0;
             #[cfg(target_arch = "x86_64")]
             if self.use_avx2 {
                 // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
@@ -583,15 +597,22 @@ fn read_affine_layer(
     #[cfg(target_arch = "x86_64")]
     let mut weights_packed_4x8 = Vec::new();
     #[cfg(target_arch = "x86_64")]
-    if output_dimensions > 1 && input_dimensions % 4 == 0 && output_dimensions % 8 == 0 {
+    if output_dimensions > 1 && input_dimensions % 4 == 0 && output_dimensions % 16 == 0 {
         let chunks = input_dimensions / 4;
-        weights_packed_4x8.resize(chunks * output_dimensions * 4, 0);
+        let total_bytes = chunks * output_dimensions * 4;
+        let mut flat = vec![0_i8; total_bytes];
         for chunk in 0..chunks {
             for output in 0..output_dimensions {
                 let src = output * padded_input_dimensions + chunk * 4;
                 let dst = (chunk * output_dimensions + output) * 4;
-                weights_packed_4x8[dst..dst + 4].copy_from_slice(&weights[src..src + 4]);
+                flat[dst..dst + 4].copy_from_slice(&weights[src..src + 4]);
             }
+        }
+        weights_packed_4x8.reserve_exact(total_bytes / 64);
+        for block in flat.chunks_exact(64) {
+            let mut arr = [0_i8; 64];
+            arr.copy_from_slice(block);
+            weights_packed_4x8.push(AlignedI8Block(arr));
         }
     }
     Ok(AffineLayer {
@@ -632,32 +653,59 @@ mod avx2 {
 
     use super::{
         BucketNetwork, NNUE_COMBINED_FEATURE_DIMS, NNUE_HIDDEN1_DIMS, NNUE_HIDDEN2_DIMS,
-        NNUE_PSQT_BUCKETS, NNUE_TRANSFORMED_FEATURE_DIMS, clipped_relu,
+        NNUE_PSQT_BUCKETS, NNUE_TRANSFORMED_FEATURE_DIMS, NNUE_WEIGHT_SCALE_BITS,
+    };
+
+    #[repr(C, align(64))]
+    struct AlignedInput([u8; NNUE_COMBINED_FEATURE_DIMS]);
+
+    const NNZ_LUT: [[u16; 8]; 256] = {
+        let mut table = [[0_u16; 8]; 256];
+        let mut mask = 0_usize;
+        while mask < 256 {
+            let mut count = 0_usize;
+            let mut bit = 0_usize;
+            while bit < 8 {
+                if (mask & (1 << bit)) != 0 {
+                    table[mask][count] = bit as u16;
+                    count += 1;
+                }
+                bit += 1;
+            }
+            mask += 1;
+        }
+        table
     };
 
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn add_feature_avx2(
         acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         psqt: &mut [i32; NNUE_PSQT_BUCKETS],
-        w: &[i16],
-        pw: &[i32],
+        w: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        pw: &[i32; NNUE_PSQT_BUCKETS],
     ) {
         let mut i = 0;
         while i < NNUE_TRANSFORMED_FEATURE_DIMS {
             unsafe {
-                let a = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-                _mm256_storeu_si256(
+                let a0 = _mm256_load_si256(acc.as_ptr().add(i) as *const __m256i);
+                let b0 = _mm256_load_si256(w.as_ptr().add(i) as *const __m256i);
+                let a1 = _mm256_load_si256(acc.as_ptr().add(i + 16) as *const __m256i);
+                let b1 = _mm256_load_si256(w.as_ptr().add(i + 16) as *const __m256i);
+                _mm256_store_si256(
                     acc.as_mut_ptr().add(i) as *mut __m256i,
-                    _mm256_add_epi16(a, b),
+                    _mm256_add_epi16(a0, b0),
+                );
+                _mm256_store_si256(
+                    acc.as_mut_ptr().add(i + 16) as *mut __m256i,
+                    _mm256_add_epi16(a1, b1),
                 );
             }
-            i += 16;
+            i += 32;
         }
         unsafe {
-            let p = _mm256_loadu_si256(psqt.as_ptr() as *const __m256i);
-            let q = _mm256_loadu_si256(pw.as_ptr() as *const __m256i);
-            _mm256_storeu_si256(psqt.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(p, q));
+            let p = _mm256_load_si256(psqt.as_ptr() as *const __m256i);
+            let q = _mm256_load_si256(pw.as_ptr() as *const __m256i);
+            _mm256_store_si256(psqt.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(p, q));
         }
     }
 
@@ -668,27 +716,36 @@ mod avx2 {
         src_psqt: &[i32; NNUE_PSQT_BUCKETS],
         dst_acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         dst_psqt: &mut [i32; NNUE_PSQT_BUCKETS],
-        wf: &[i16],
-        wt: &[i16],
-        pf: &[i32],
-        pt: &[i32],
+        wf: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        wt: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        pf: &[i32; NNUE_PSQT_BUCKETS],
+        pt: &[i32; NNUE_PSQT_BUCKETS],
     ) {
         let mut i = 0;
         while i < NNUE_TRANSFORMED_FEATURE_DIMS {
             unsafe {
-                let s = _mm256_loadu_si256(src_acc.as_ptr().add(i) as *const __m256i);
-                let f = _mm256_loadu_si256(wf.as_ptr().add(i) as *const __m256i);
-                let t = _mm256_loadu_si256(wt.as_ptr().add(i) as *const __m256i);
-                let d = _mm256_add_epi16(_mm256_sub_epi16(s, f), t);
-                _mm256_storeu_si256(dst_acc.as_mut_ptr().add(i) as *mut __m256i, d);
+                let s0 = _mm256_load_si256(src_acc.as_ptr().add(i) as *const __m256i);
+                let f0 = _mm256_load_si256(wf.as_ptr().add(i) as *const __m256i);
+                let t0 = _mm256_load_si256(wt.as_ptr().add(i) as *const __m256i);
+                let s1 = _mm256_load_si256(src_acc.as_ptr().add(i + 16) as *const __m256i);
+                let f1 = _mm256_load_si256(wf.as_ptr().add(i + 16) as *const __m256i);
+                let t1 = _mm256_load_si256(wt.as_ptr().add(i + 16) as *const __m256i);
+                _mm256_store_si256(
+                    dst_acc.as_mut_ptr().add(i) as *mut __m256i,
+                    _mm256_add_epi16(_mm256_sub_epi16(s0, f0), t0),
+                );
+                _mm256_store_si256(
+                    dst_acc.as_mut_ptr().add(i + 16) as *mut __m256i,
+                    _mm256_add_epi16(_mm256_sub_epi16(s1, f1), t1),
+                );
             }
-            i += 16;
+            i += 32;
         }
         unsafe {
-            let s = _mm256_loadu_si256(src_psqt.as_ptr() as *const __m256i);
-            let f = _mm256_loadu_si256(pf.as_ptr() as *const __m256i);
-            let t = _mm256_loadu_si256(pt.as_ptr() as *const __m256i);
-            _mm256_storeu_si256(
+            let s = _mm256_load_si256(src_psqt.as_ptr() as *const __m256i);
+            let f = _mm256_load_si256(pf.as_ptr() as *const __m256i);
+            let t = _mm256_load_si256(pt.as_ptr() as *const __m256i);
+            _mm256_store_si256(
                 dst_psqt.as_mut_ptr() as *mut __m256i,
                 _mm256_add_epi32(_mm256_sub_epi32(s, f), t),
             );
@@ -702,31 +759,41 @@ mod avx2 {
         src_psqt: &[i32; NNUE_PSQT_BUCKETS],
         dst_acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         dst_psqt: &mut [i32; NNUE_PSQT_BUCKETS],
-        wf: &[i16],
-        wt: &[i16],
-        wc: &[i16],
-        pf: &[i32],
-        pt: &[i32],
-        pc: &[i32],
+        wf: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        wt: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        wc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        pf: &[i32; NNUE_PSQT_BUCKETS],
+        pt: &[i32; NNUE_PSQT_BUCKETS],
+        pc: &[i32; NNUE_PSQT_BUCKETS],
     ) {
         let mut i = 0;
         while i < NNUE_TRANSFORMED_FEATURE_DIMS {
             unsafe {
-                let s = _mm256_loadu_si256(src_acc.as_ptr().add(i) as *const __m256i);
-                let f = _mm256_loadu_si256(wf.as_ptr().add(i) as *const __m256i);
-                let t = _mm256_loadu_si256(wt.as_ptr().add(i) as *const __m256i);
-                let c = _mm256_loadu_si256(wc.as_ptr().add(i) as *const __m256i);
-                let d = _mm256_sub_epi16(_mm256_add_epi16(_mm256_sub_epi16(s, f), t), c);
-                _mm256_storeu_si256(dst_acc.as_mut_ptr().add(i) as *mut __m256i, d);
+                let s0 = _mm256_load_si256(src_acc.as_ptr().add(i) as *const __m256i);
+                let f0 = _mm256_load_si256(wf.as_ptr().add(i) as *const __m256i);
+                let t0 = _mm256_load_si256(wt.as_ptr().add(i) as *const __m256i);
+                let c0 = _mm256_load_si256(wc.as_ptr().add(i) as *const __m256i);
+                let s1 = _mm256_load_si256(src_acc.as_ptr().add(i + 16) as *const __m256i);
+                let f1 = _mm256_load_si256(wf.as_ptr().add(i + 16) as *const __m256i);
+                let t1 = _mm256_load_si256(wt.as_ptr().add(i + 16) as *const __m256i);
+                let c1 = _mm256_load_si256(wc.as_ptr().add(i + 16) as *const __m256i);
+                _mm256_store_si256(
+                    dst_acc.as_mut_ptr().add(i) as *mut __m256i,
+                    _mm256_sub_epi16(_mm256_add_epi16(_mm256_sub_epi16(s0, f0), t0), c0),
+                );
+                _mm256_store_si256(
+                    dst_acc.as_mut_ptr().add(i + 16) as *mut __m256i,
+                    _mm256_sub_epi16(_mm256_add_epi16(_mm256_sub_epi16(s1, f1), t1), c1),
+                );
             }
-            i += 16;
+            i += 32;
         }
         unsafe {
-            let s = _mm256_loadu_si256(src_psqt.as_ptr() as *const __m256i);
-            let f = _mm256_loadu_si256(pf.as_ptr() as *const __m256i);
-            let t = _mm256_loadu_si256(pt.as_ptr() as *const __m256i);
-            let c = _mm256_loadu_si256(pc.as_ptr() as *const __m256i);
-            _mm256_storeu_si256(
+            let s = _mm256_load_si256(src_psqt.as_ptr() as *const __m256i);
+            let f = _mm256_load_si256(pf.as_ptr() as *const __m256i);
+            let t = _mm256_load_si256(pt.as_ptr() as *const __m256i);
+            let c = _mm256_load_si256(pc.as_ptr() as *const __m256i);
+            _mm256_store_si256(
                 dst_psqt.as_mut_ptr() as *mut __m256i,
                 _mm256_sub_epi32(_mm256_add_epi32(_mm256_sub_epi32(s, f), t), c),
             );
@@ -734,71 +801,113 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn transform_slice_avx2(
-        src: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
-        out: &mut [u8],
-    ) {
-        let max_val = _mm256_set1_epi8(127);
-        let mut i = 0;
-        while i < NNUE_TRANSFORMED_FEATURE_DIMS {
-            unsafe {
-                let v0 = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
-                let v1 = _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i);
-                let packed = _mm256_packus_epi16(v0, v1);
-                let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
-                let clamped = _mm256_min_epu8(ordered, max_val);
-                _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, clamped);
-            }
-            i += 32;
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn forward_layers_avx2(
-        input: &[u8; NNUE_COMBINED_FEATURE_DIMS],
+    pub(super) unsafe fn evaluate_layers_avx2(
+        first_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        second_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         layer: &BucketNetwork,
     ) -> i32 {
+        let zero = _mm256_setzero_si256();
+        let max_val = _mm256_set1_epi8(127);
         let ones16 = _mm256_set1_epi16(1);
 
-        // Hidden 1: 1024 u8 -> 16 i32 (branchless AVX2 movemask non-zero chunk scan)
-        let zero = _mm256_setzero_si256();
-        let mut acc0 =
-            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr() as *const __m256i) };
-        let mut acc1 =
-            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr().add(8) as *const __m256i) };
-        let in_u32_ptr = input.as_ptr() as *const u32;
-        let w1_ptr = layer.hidden1.weights_packed_4x8.as_ptr();
-        for block in 0..(NNUE_COMBINED_FEATURE_DIMS / 32) {
-            let v = unsafe { _mm256_loadu_si256(input.as_ptr().add(block * 32) as *const __m256i) };
-            let eq_zero = _mm256_cmpeq_epi32(v, zero);
-            let mut nnz_mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(eq_zero))) & 0xff;
-            let base_chunk = block * 8;
-            while nnz_mask != 0 {
-                let bit = nnz_mask.trailing_zeros() as usize;
-                nnz_mask &= nnz_mask - 1;
-                let chunk = base_chunk + bit;
-                let raw = unsafe { *in_u32_ptr.add(chunk) };
-                let in4 = _mm256_set1_epi32(raw as i32);
-                let w_off = chunk * NNUE_HIDDEN1_DIMS * 4;
+        // Fused ClippedReLU transform + branchless LUT non-zero 4-byte chunk extraction.
+        let mut input = AlignedInput([0_u8; NNUE_COMBINED_FEATURE_DIMS]);
+        let mut nnz_indices = [0_u16; NNUE_COMBINED_FEATURE_DIMS / 4 + 8];
+        let mut nnz_count = 0_usize;
+        let mut base_vec = _mm_setzero_si128();
+        let step_vec = _mm_set1_epi16(8);
+        let input_ptr = input.0.as_mut_ptr();
+        let nnz_ptr = nnz_indices.as_mut_ptr();
+
+        for (half, src) in [first_acc, second_acc].into_iter().enumerate() {
+            let out_base = half * NNUE_TRANSFORMED_FEATURE_DIMS;
+            let mut i = 0;
+            while i < NNUE_TRANSFORMED_FEATURE_DIMS {
                 unsafe {
-                    let w0 = _mm256_loadu_si256(w1_ptr.add(w_off) as *const __m256i);
-                    let w1 = _mm256_loadu_si256(w1_ptr.add(w_off + 32) as *const __m256i);
-                    let p0 = _mm256_maddubs_epi16(in4, w0);
-                    let p1 = _mm256_maddubs_epi16(in4, w1);
-                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones16));
-                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones16));
+                    let v0 = _mm256_load_si256(src.as_ptr().add(i) as *const __m256i);
+                    let v1 = _mm256_load_si256(src.as_ptr().add(i + 16) as *const __m256i);
+                    let packed = _mm256_packus_epi16(v0, v1);
+                    let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+                    let clamped = _mm256_min_epu8(ordered, max_val);
+                    _mm256_store_si256(input_ptr.add(out_base + i) as *mut __m256i, clamped);
+
+                    let eq_zero = _mm256_cmpeq_epi32(clamped, zero);
+                    let mask =
+                        ((!_mm256_movemask_ps(_mm256_castsi256_ps(eq_zero))) & 0xff) as usize;
+                    let lut =
+                        _mm_loadu_si128(NNZ_LUT.get_unchecked(mask).as_ptr() as *const __m128i);
+                    _mm_storeu_si128(
+                        nnz_ptr.add(nnz_count) as *mut __m128i,
+                        _mm_add_epi16(lut, base_vec),
+                    );
+                    nnz_count += mask.count_ones() as usize;
+                    base_vec = _mm_add_epi16(base_vec, step_vec);
                 }
+                i += 32;
             }
         }
-        let mut hidden1_raw = [0_i32; NNUE_HIDDEN1_DIMS];
-        unsafe {
-            _mm256_storeu_si256(hidden1_raw.as_mut_ptr() as *mut __m256i, acc0);
-            _mm256_storeu_si256(hidden1_raw.as_mut_ptr().add(8) as *mut __m256i, acc1);
-        }
-        let mut hidden1 = [0_u8; NNUE_HIDDEN1_DIMS];
-        clipped_relu(&hidden1_raw, &mut hidden1);
 
-        // Hidden 2: 16 u8 -> 32 i32
+        // Hidden 1: 1024 u8 -> 16 i32 (2x unrolled, 4 accumulators, 64-byte aligned weights).
+        let mut acc0_a =
+            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr() as *const __m256i) };
+        let mut acc1_a =
+            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr().add(8) as *const __m256i) };
+        let mut acc0_b = zero;
+        let mut acc1_b = zero;
+        let in_u32_ptr = input.0.as_ptr() as *const u32;
+        let w1_ptr = layer.hidden1.weights_packed_4x8.as_ptr() as *const i8;
+        let mut idx = 0_usize;
+        while idx + 1 < nnz_count {
+            unsafe {
+                let c0 = *nnz_indices.get_unchecked(idx) as usize;
+                let c1 = *nnz_indices.get_unchecked(idx + 1) as usize;
+                let in0 = _mm256_set1_epi32(*in_u32_ptr.add(c0) as i32);
+                let in1 = _mm256_set1_epi32(*in_u32_ptr.add(c1) as i32);
+                let w0_ptr = w1_ptr.add(c0 * NNUE_HIDDEN1_DIMS * 4);
+                let w1_ptr_b = w1_ptr.add(c1 * NNUE_HIDDEN1_DIMS * 4);
+                let p0_a = _mm256_maddubs_epi16(in0, _mm256_load_si256(w0_ptr as *const __m256i));
+                let p1_a =
+                    _mm256_maddubs_epi16(in0, _mm256_load_si256(w0_ptr.add(32) as *const __m256i));
+                let p0_b = _mm256_maddubs_epi16(in1, _mm256_load_si256(w1_ptr_b as *const __m256i));
+                let p1_b = _mm256_maddubs_epi16(
+                    in1,
+                    _mm256_load_si256(w1_ptr_b.add(32) as *const __m256i),
+                );
+                acc0_a = _mm256_add_epi32(acc0_a, _mm256_madd_epi16(p0_a, ones16));
+                acc1_a = _mm256_add_epi32(acc1_a, _mm256_madd_epi16(p1_a, ones16));
+                acc0_b = _mm256_add_epi32(acc0_b, _mm256_madd_epi16(p0_b, ones16));
+                acc1_b = _mm256_add_epi32(acc1_b, _mm256_madd_epi16(p1_b, ones16));
+            }
+            idx += 2;
+        }
+        if idx < nnz_count {
+            unsafe {
+                let c0 = *nnz_indices.get_unchecked(idx) as usize;
+                let in0 = _mm256_set1_epi32(*in_u32_ptr.add(c0) as i32);
+                let w0_ptr = w1_ptr.add(c0 * NNUE_HIDDEN1_DIMS * 4);
+                let p0 = _mm256_maddubs_epi16(in0, _mm256_load_si256(w0_ptr as *const __m256i));
+                let p1 =
+                    _mm256_maddubs_epi16(in0, _mm256_load_si256(w0_ptr.add(32) as *const __m256i));
+                acc0_a = _mm256_add_epi32(acc0_a, _mm256_madd_epi16(p0, ones16));
+                acc1_a = _mm256_add_epi32(acc1_a, _mm256_madd_epi16(p1, ones16));
+            }
+        }
+        let acc0 = _mm256_add_epi32(acc0_a, acc0_b);
+        let acc1 = _mm256_add_epi32(acc1_a, acc1_b);
+
+        // In-register ClippedReLU for hidden1 (16 i32 -> 16 u8 in one __m128i).
+        let s0 = _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(acc0);
+        let s1 = _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(acc1);
+        let p16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(s0, s1));
+        let hidden1_vec = _mm_min_epu8(
+            _mm_packus_epi16(
+                _mm256_castsi256_si128(p16),
+                _mm256_extracti128_si256::<1>(p16),
+            ),
+            _mm_set1_epi8(127),
+        );
+
+        // Hidden 2: 16 u8 -> 32 i32 (unrolled 4 chunks, 64-byte aligned weights).
         let b2_ptr = layer.hidden2.biases.as_ptr();
         let (mut h2_0, mut h2_1, mut h2_2, mut h2_3) = unsafe {
             (
@@ -808,25 +917,21 @@ mod avx2 {
                 _mm256_loadu_si256(b2_ptr.add(24) as *const __m256i),
             )
         };
-        let w2_ptr = layer.hidden2.weights_packed_4x8.as_ptr();
-        for chunk in 0..(NNUE_HIDDEN1_DIMS / 4) {
-            let offset = chunk * 4;
-            let raw = u32::from_ne_bytes([
-                hidden1[offset],
-                hidden1[offset + 1],
-                hidden1[offset + 2],
-                hidden1[offset + 3],
-            ]);
-            if raw == 0 {
-                continue;
-            }
-            let in4 = _mm256_set1_epi32(raw as i32);
+        let w2_ptr = layer.hidden2.weights_packed_4x8.as_ptr() as *const i8;
+        let h1_chunks = [
+            _mm_cvtsi128_si32(hidden1_vec),
+            _mm_extract_epi32::<1>(hidden1_vec),
+            _mm_extract_epi32::<2>(hidden1_vec),
+            _mm_extract_epi32::<3>(hidden1_vec),
+        ];
+        for (chunk, raw) in h1_chunks.into_iter().enumerate() {
+            let in4 = _mm256_set1_epi32(raw);
             let w_off = chunk * NNUE_HIDDEN2_DIMS * 4;
             unsafe {
-                let w0 = _mm256_loadu_si256(w2_ptr.add(w_off) as *const __m256i);
-                let w1 = _mm256_loadu_si256(w2_ptr.add(w_off + 32) as *const __m256i);
-                let w2 = _mm256_loadu_si256(w2_ptr.add(w_off + 64) as *const __m256i);
-                let w3 = _mm256_loadu_si256(w2_ptr.add(w_off + 96) as *const __m256i);
+                let w0 = _mm256_load_si256(w2_ptr.add(w_off) as *const __m256i);
+                let w1 = _mm256_load_si256(w2_ptr.add(w_off + 32) as *const __m256i);
+                let w2 = _mm256_load_si256(w2_ptr.add(w_off + 64) as *const __m256i);
+                let w3 = _mm256_load_si256(w2_ptr.add(w_off + 96) as *const __m256i);
                 h2_0 = _mm256_add_epi32(
                     h2_0,
                     _mm256_madd_epi16(_mm256_maddubs_epi16(in4, w0), ones16),
@@ -845,21 +950,24 @@ mod avx2 {
                 );
             }
         }
-        let mut hidden2_raw = [0_i32; NNUE_HIDDEN2_DIMS];
-        unsafe {
-            _mm256_storeu_si256(hidden2_raw.as_mut_ptr() as *mut __m256i, h2_0);
-            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(8) as *mut __m256i, h2_1);
-            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(16) as *mut __m256i, h2_2);
-            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(24) as *mut __m256i, h2_3);
-        }
-        let mut hidden2 = [0_u8; NNUE_HIDDEN2_DIMS];
-        clipped_relu(&hidden2_raw, &mut hidden2);
+
+        // In-register ClippedReLU for hidden2 (32 i32 -> 32 u8 in one __m256i).
+        let h2_p01 = _mm256_packs_epi32(
+            _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(h2_0),
+            _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(h2_1),
+        );
+        let h2_p23 = _mm256_packs_epi32(
+            _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(h2_2),
+            _mm256_srai_epi32::<NNUE_WEIGHT_SCALE_BITS>(h2_3),
+        );
+        let h2_packed = _mm256_packus_epi16(h2_p01, h2_p23);
+        let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let hidden2_vec = _mm256_min_epu8(_mm256_permutevar8x32_epi32(h2_packed, perm), max_val);
 
         // Output: 32 u8 -> 1 i32
         unsafe {
-            let in32 = _mm256_loadu_si256(hidden2.as_ptr() as *const __m256i);
             let w32 = _mm256_loadu_si256(layer.output.weights.as_ptr() as *const __m256i);
-            let sum32 = _mm256_madd_epi16(_mm256_maddubs_epi16(in32, w32), ones16);
+            let sum32 = _mm256_madd_epi16(_mm256_maddubs_epi16(hidden2_vec, w32), ones16);
             let hi128 = _mm256_extracti128_si256::<1>(sum32);
             let lo128 = _mm256_castsi256_si128(sum32);
             let sum128 = _mm_add_epi32(lo128, hi128);
