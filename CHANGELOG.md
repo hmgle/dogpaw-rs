@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+- Measured strength vs `0.2.1` (`Hash=64`, `50ms/move`): `+361 Elo` across 54
+  balanced games at `Threads=1` (`+42 =12 -0`, score `0.889`, LOS `100.0%`),
+  `+157 Elo` across 26 games on `openings/strength-small.txt` (`+14 =9 -3`,
+  undefeated on all 10 balanced openings), and `+20 =0 -0` at `Threads=2`;
+  fixed-time throughput reaches `3.9x–4.5x` NPS on 1 thread and `8.8x–10.2x`
+  NPS on 4 threads.
+
 - Fix null-move pruning material gating to use the moving side's attacking
   material (`Rook`/`Cannon`/`Knight`) instead of pawn count; fix reverse
   futility pruning `improving` sign and pawn-hash correction history indexing.
@@ -78,7 +87,8 @@ All notable changes to this project are documented in this file.
 - Improve the search hot path, transposition-table access, and quiescence capture ordering.
 - Add automated, checksum-protected release packages for Linux, Windows, and macOS.
 
-[Unreleased]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hmgle/dogpaw-rs/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/hmgle/dogpaw-rs/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hmgle/dogpaw-rs/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/hmgle/dogpaw-rs/compare/v0.1.0...v0.1.1
