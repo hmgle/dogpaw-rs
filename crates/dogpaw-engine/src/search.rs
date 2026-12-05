@@ -935,24 +935,6 @@ impl SearchContext {
         }
     }
 
-    fn propagate_move(&self, position: &mut Position, mv: Move) {
-        let Some(network) = &self.searcher.nnue else {
-            return;
-        };
-        let Some((moved, captured, parent_state)) = position.last_undo_snapshot() else {
-            return;
-        };
-        let propagated = network.propagate_from_parent(
-            position,
-            parent_state,
-            moved,
-            mv.from(),
-            mv.to(),
-            captured,
-        );
-        position.replace_nnue_state(propagated);
-    }
-
     fn killer_pair(&self, ply: u8) -> [Move; 2] {
         self.killers
             .get(ply as usize)
@@ -1738,7 +1720,6 @@ impl Searcher {
             }
             let mv = root_line.mv;
             root.do_move_unchecked(mv).expect("root move must be legal");
-            context.propagate_move(&mut root, mv);
             let mut child_pv = PvLine::new();
             let score = if index == 0 {
                 -negamax(
@@ -1884,7 +1865,6 @@ impl Searcher {
                         }
                         let mv = root_line.mv;
                         root.do_move_unchecked(mv).expect("root move must be legal");
-                        context.propagate_move(&mut root, mv);
                         let mut child_pv = PvLine::new();
                         let current_alpha = shared_alpha.load(AtomicOrdering::Relaxed);
                         let score = if index == 0 {
@@ -2226,7 +2206,6 @@ fn negamax(
                 position
                     .do_move_with_check_hint(mv, position.gives_check(mv))
                     .expect("legal capture");
-                context.propagate_move(position, mv);
                 let mut child_pv = PvLine::new();
                 let mut score = -qsearch(
                     position,
@@ -2384,7 +2363,6 @@ fn negamax(
         position
             .do_move_with_check_hint(mv, gives_check)
             .expect("legal move");
-        context.propagate_move(position, mv);
         let mut child_pv = PvLine::new();
         let score = if searched_index == 0 {
             -negamax(
@@ -2646,7 +2624,6 @@ fn qsearch(
                 break;
             }
             position.do_move_unchecked(mv).expect("legal evasion");
-            context.propagate_move(position, mv);
             let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
@@ -2730,7 +2707,6 @@ fn qsearch(
                 continue;
             }
             position.do_move_unchecked(mv).expect("legal capture");
-            context.propagate_move(position, mv);
             let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
@@ -2775,7 +2751,6 @@ fn qsearch(
         position
             .do_move_with_check_hint(mv, position.gives_check(mv))
             .expect("legal capture");
-        context.propagate_move(position, mv);
         let mut child_pv = PvLine::new();
         let score = -qsearch(
             position,
@@ -2828,7 +2803,6 @@ fn qsearch(
             if index < QSEARCH_MAX_QUIET_CHECKS {
                 context.quiet_checks_searched += 1;
             }
-            context.propagate_move(position, mv);
             let mut child_pv = PvLine::new();
             let score = -qsearch(
                 position,
@@ -3318,7 +3292,6 @@ fn singular_extension(
         }
 
         position.do_move_unchecked(mv).expect("legal move");
-        context.propagate_move(position, mv);
         let mut child_pv = PvLine::new();
         let score = -negamax(
             position,

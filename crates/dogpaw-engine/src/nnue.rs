@@ -107,6 +107,8 @@ struct AffineLayer {
     biases: Vec<i32>,
     weights: Vec<i8>,
     weights_by_input: Vec<i8>,
+    #[cfg(target_arch = "x86_64")]
+    weights_packed_4x8: Vec<i8>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +121,8 @@ struct BucketNetwork {
 #[derive(Debug, Clone)]
 pub struct NnueNetwork {
     id: u64,
+    #[cfg(target_arch = "x86_64")]
+    use_avx2: bool,
     name: String,
     loaded_file: String,
     description: String,
@@ -198,6 +202,8 @@ impl NnueNetwork {
 
         Ok(Self {
             id: compute_network_id(&name, &loaded_file, &description),
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
             name,
             loaded_file,
             description,
@@ -261,47 +267,27 @@ impl NnueNetwork {
 
         let bucket = bucket_for_position(position);
         let mut input = [0_u8; NNUE_COMBINED_FEATURE_DIMS];
-        let (white_psqt, black_psqt, psqt) = if position.side_to_move() == Color::White {
-            let white = self.transform(
-                position,
-                Color::White,
-                &mut input[..NNUE_TRANSFORMED_FEATURE_DIMS],
-            );
-            let black = self.transform(
-                position,
-                Color::Black,
-                &mut input[NNUE_TRANSFORMED_FEATURE_DIMS..],
-            );
-            let psqt = (white[bucket] - black[bucket]) / 2;
-            (white, black, psqt)
+        let state = position.nnue_state();
+        let (first_idx, second_idx) = if position.side_to_move() == Color::White {
+            (Color::White.index(), Color::Black.index())
         } else {
-            let black = self.transform(
-                position,
-                Color::Black,
-                &mut input[..NNUE_TRANSFORMED_FEATURE_DIMS],
-            );
-            let white = self.transform(
-                position,
-                Color::White,
-                &mut input[NNUE_TRANSFORMED_FEATURE_DIMS..],
-            );
-            let psqt = (black[bucket] - white[bucket]) / 2;
-            (white, black, psqt)
+            (Color::Black.index(), Color::White.index())
         };
+        debug_assert!(
+            state.network_id == self.id && state.computed[first_idx] && state.computed[second_idx]
+        );
+        self.transform_slice(
+            &state.accumulation[first_idx],
+            &mut input[..NNUE_TRANSFORMED_FEATURE_DIMS],
+        );
+        self.transform_slice(
+            &state.accumulation[second_idx],
+            &mut input[NNUE_TRANSFORMED_FEATURE_DIMS..],
+        );
+        let psqt = (state.psqt[first_idx][bucket] - state.psqt[second_idx][bucket]) / 2;
 
-        let _ = (white_psqt, black_psqt);
         let layer = &self.buckets[bucket];
-        let mut hidden1_raw = [0_i32; NNUE_HIDDEN1_DIMS];
-        affine_forward(&input, &layer.hidden1, &mut hidden1_raw);
-        let mut hidden1 = [0_u8; NNUE_HIDDEN1_DIMS];
-        clipped_relu(&hidden1_raw, &mut hidden1);
-
-        let mut hidden2_raw = [0_i32; NNUE_HIDDEN2_DIMS];
-        affine_forward(&hidden1, &layer.hidden2, &mut hidden2_raw);
-        let mut hidden2 = [0_u8; NNUE_HIDDEN2_DIMS];
-        clipped_relu(&hidden2_raw, &mut hidden2);
-
-        let positional = affine_forward_scalar(&hidden2, &layer.output);
+        let positional = self.forward_layers(&input, layer);
         Ok(NnueEvaluation {
             bucket,
             psqt,
@@ -309,129 +295,119 @@ impl NnueNetwork {
         })
     }
 
-    pub(crate) fn propagate_from_parent(
+    fn forward_layers(
         &self,
-        position: &Position,
-        parent: &NnueAccumulatorState,
-        moved: Piece,
-        from: Square,
-        to: Square,
-        captured: Option<Piece>,
-    ) -> NnueAccumulatorState {
-        if parent.network_id != self.id {
-            return NnueAccumulatorState::default();
+        input: &[u8; NNUE_COMBINED_FEATURE_DIMS],
+        layer: &BucketNetwork,
+    ) -> i32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
+            return unsafe { avx2::forward_layers_avx2(input, layer) };
         }
-
-        let mut child = NnueAccumulatorState {
-            network_id: self.id,
-            ..NnueAccumulatorState::default()
-        };
-
-        for perspective in Color::ALL {
-            let idx = perspective.index();
-            if !parent.computed[idx] {
-                continue;
-            }
-            if moved == Piece::new(perspective, PieceKind::King) {
-                self.refresh_perspective(position, perspective, &mut child);
-                continue;
-            }
-
-            child.accumulation[idx] = parent.accumulation[idx];
-            child.psqt[idx] = parent.psqt[idx];
-            self.apply_feature_delta(
-                &mut child.accumulation[idx],
-                &mut child.psqt[idx],
-                self.feature_index(perspective, position.king_square(perspective), moved, from),
-                -1,
-            );
-            self.apply_feature_delta(
-                &mut child.accumulation[idx],
-                &mut child.psqt[idx],
-                self.feature_index(perspective, position.king_square(perspective), moved, to),
-                1,
-            );
-            if let Some(captured) = captured {
-                self.apply_feature_delta(
-                    &mut child.accumulation[idx],
-                    &mut child.psqt[idx],
-                    self.feature_index(
-                        perspective,
-                        position.king_square(perspective),
-                        captured,
-                        to,
-                    ),
-                    -1,
-                );
-            }
-            child.computed[idx] = true;
-        }
-        child
+        forward_layers_scalar(input, layer)
     }
 
     /// Prepare the position's accumulator before a search starts.
     ///
-    /// Positions arriving from the UCCI/Wasm frontends may have a blank NNUE
-    /// state because moves are applied before a network is loaded.  Seeding
-    /// the root once lets every root child use incremental propagation instead
-    /// of rebuilding both perspectives independently.
+    /// Seeding the root once lets every lazily evaluated child propagate
+    /// incrementally instead of rebuilding both perspectives from scratch.
     pub(crate) fn prepare_position(&self, position: &mut Position) {
         self.ensure_state(position);
     }
 
-    fn transform(
-        &self,
-        position: &Position,
-        perspective: Color,
-        out: &mut [u8],
-    ) -> [i32; NNUE_PSQT_BUCKETS] {
-        let state = position.nnue_state();
-        let idx = perspective.index();
-        debug_assert!(state.network_id == self.id && state.computed[idx]);
-        for (index, value) in state.accumulation[idx].iter().enumerate() {
-            out[index] = match *value {
-                value if value <= 0 => 0,
-                value if value >= 127 => 127,
-                value => value as u8,
-            };
+    fn transform_slice(&self, src: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS], out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
+            unsafe { avx2::transform_slice_avx2(src, out) };
+            return;
         }
-        state.psqt[idx]
+        transform_slice_scalar(src, out);
     }
 
     fn ensure_state(&self, position: &mut Position) {
-        if position.nnue_state().network_id == self.id
-            && position.nnue_state().computed == [true; 2]
-        {
-            return;
-        }
-        if position.nnue_state().network_id != self.id {
-            let mut state = NnueAccumulatorState {
-                network_id: self.id,
-                ..NnueAccumulatorState::default()
-            };
-            position.replace_nnue_state(state.clone());
-            self.refresh_perspective(position, Color::White, &mut state);
-            self.refresh_perspective(position, Color::Black, &mut state);
-            position.replace_nnue_state(state);
+        let state = position.nnue_state();
+        if state.network_id == self.id && state.computed == [true; 2] {
             return;
         }
 
-        let mut state = position.nnue_state().clone();
-        let mut changed = false;
-        for perspective in Color::ALL {
-            if !state.computed[perspective.index()] {
-                self.refresh_perspective(position, perspective, &mut state);
-                changed = true;
-            }
+        const MAX_LAZY_CHAIN: usize = 8;
+        let (board, occupied_u128, king_sq, cur_ply, states, undo_stack) =
+            position.nnue_parts_mut();
+
+        if states[cur_ply].network_id != self.id {
+            states[cur_ply].network_id = self.id;
+            states[cur_ply].computed = [false; 2];
         }
-        if changed {
-            position.replace_nnue_state(state);
+
+        for perspective in Color::ALL {
+            let p = perspective.index();
+            if states[cur_ply].computed[p] {
+                continue;
+            }
+
+            let own_king = Piece::new(perspective, PieceKind::King);
+            let mut ancestor = None;
+            let min_ply = cur_ply.saturating_sub(MAX_LAZY_CHAIN);
+            let mut k = cur_ply;
+            while k > min_ply {
+                let undo = &undo_stack[k - 1];
+                if undo.moved == own_king {
+                    break;
+                }
+                k -= 1;
+                if states[k].network_id == self.id && states[k].computed[p] {
+                    ancestor = Some(k);
+                    break;
+                }
+            }
+
+            if let Some(anc) = ancestor {
+                let king = king_sq[p];
+                for step in (anc + 1)..=cur_ply {
+                    let undo = &undo_stack[step - 1];
+                    let from_feat =
+                        self.feature_index(perspective, king, undo.moved, undo.mv.from());
+                    let to_feat = self.feature_index(perspective, king, undo.moved, undo.mv.to());
+                    let cap_feat = undo
+                        .captured
+                        .map(|cap| self.feature_index(perspective, king, cap, undo.mv.to()));
+                    let (left, right) = states.split_at_mut(step);
+                    let parent = &left[step - 1];
+                    let child = &mut right[0];
+                    if child.network_id != self.id {
+                        child.network_id = self.id;
+                        child.computed = [false; 2];
+                    }
+                    self.apply_move_delta(
+                        &parent.accumulation[p],
+                        &parent.psqt[p],
+                        &mut child.accumulation[p],
+                        &mut child.psqt[p],
+                        from_feat,
+                        to_feat,
+                        cap_feat,
+                    );
+                    child.computed[p] = true;
+                }
+            } else {
+                self.refresh_perspective_in_place(
+                    board,
+                    occupied_u128,
+                    king_sq[p],
+                    perspective,
+                    &mut states[cur_ply],
+                );
+            }
         }
     }
 
-    fn refresh_perspective(
+    fn refresh_perspective_in_place(
         &self,
-        position: &Position,
+        board: &[Option<Piece>; BOARD_LEN],
+        mut occupied: u128,
+        king_sq: Square,
         perspective: Color,
         state: &mut NnueAccumulatorState,
     ) {
@@ -439,26 +415,25 @@ impl NnueNetwork {
         state.accumulation[idx].copy_from_slice(&self.transformer.biases);
         state.psqt[idx] = [0; NNUE_PSQT_BUCKETS];
 
-        let oriented_king = orient_square(perspective, position.king_square(perspective));
+        let oriented_king = orient_square(perspective, king_sq);
         let king_base = king_base(oriented_king);
-        for index in 0..BOARD_LEN {
-            let sq = Square::from_index(index as u8);
-            let Some(piece) = position.board()[index] else {
-                continue;
-            };
-            let oriented_sq = orient_square(perspective, sq);
+        while occupied != 0 {
+            let index = occupied.trailing_zeros() as usize;
+            occupied &= occupied - 1;
+            let piece = board[index].expect("occupied piece");
+            let oriented_sq = orient_square(perspective, Square::from_index(index as u8));
             let feature_index = king_base + piece_base(perspective, piece) + oriented_sq.index();
-            self.apply_feature_delta(
+            self.add_feature(
                 &mut state.accumulation[idx],
                 &mut state.psqt[idx],
                 feature_index,
-                1,
             );
         }
         state.network_id = self.id;
         state.computed[idx] = true;
     }
 
+    #[inline(always)]
     fn feature_index(
         &self,
         perspective: Color,
@@ -471,24 +446,84 @@ impl NnueNetwork {
         king_base(oriented_king) + piece_base(perspective, piece) + oriented_sq.index()
     }
 
-    fn apply_feature_delta(
+    fn add_feature(
         &self,
         accumulation: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
         psqt: &mut [i32; NNUE_PSQT_BUCKETS],
         index: usize,
-        sign: i16,
     ) {
-        let feature_offset = index * NNUE_TRANSFORMED_FEATURE_DIMS;
-        for (slot, weight) in accumulation.iter_mut().zip(
-            self.transformer.weights
-                [feature_offset..feature_offset + NNUE_TRANSFORMED_FEATURE_DIMS]
-                .iter(),
-        ) {
-            *slot += sign * *weight;
+        let w = &self.transformer.weights
+            [index * NNUE_TRANSFORMED_FEATURE_DIMS..(index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
+        let pw = &self.transformer.psqt_weights
+            [index * NNUE_PSQT_BUCKETS..(index + 1) * NNUE_PSQT_BUCKETS];
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
+            unsafe { avx2::add_feature_avx2(accumulation, psqt, w, pw) };
+            return;
         }
-        let psqt_offset = index * NNUE_PSQT_BUCKETS;
+        for (slot, weight) in accumulation.iter_mut().zip(w.iter()) {
+            *slot += *weight;
+        }
         for bucket in 0..NNUE_PSQT_BUCKETS {
-            psqt[bucket] += sign as i32 * self.transformer.psqt_weights[psqt_offset + bucket];
+            psqt[bucket] += pw[bucket];
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_move_delta(
+        &self,
+        src_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        src_psqt: &[i32; NNUE_PSQT_BUCKETS],
+        dst_acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        dst_psqt: &mut [i32; NNUE_PSQT_BUCKETS],
+        from_index: usize,
+        to_index: usize,
+        cap_index: Option<usize>,
+    ) {
+        let wf = &self.transformer.weights[from_index * NNUE_TRANSFORMED_FEATURE_DIMS
+            ..(from_index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
+        let wt = &self.transformer.weights[to_index * NNUE_TRANSFORMED_FEATURE_DIMS
+            ..(to_index + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
+        let pf = &self.transformer.psqt_weights
+            [from_index * NNUE_PSQT_BUCKETS..(from_index + 1) * NNUE_PSQT_BUCKETS];
+        let pt = &self.transformer.psqt_weights
+            [to_index * NNUE_PSQT_BUCKETS..(to_index + 1) * NNUE_PSQT_BUCKETS];
+
+        if let Some(cap) = cap_index {
+            let wc = &self.transformer.weights
+                [cap * NNUE_TRANSFORMED_FEATURE_DIMS..(cap + 1) * NNUE_TRANSFORMED_FEATURE_DIMS];
+            let pc = &self.transformer.psqt_weights
+                [cap * NNUE_PSQT_BUCKETS..(cap + 1) * NNUE_PSQT_BUCKETS];
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
+                unsafe {
+                    avx2::sub_add_sub_avx2(
+                        src_acc, src_psqt, dst_acc, dst_psqt, wf, wt, wc, pf, pt, pc,
+                    )
+                };
+                return;
+            }
+            for i in 0..NNUE_TRANSFORMED_FEATURE_DIMS {
+                dst_acc[i] = src_acc[i] - wf[i] + wt[i] - wc[i];
+            }
+            for b in 0..NNUE_PSQT_BUCKETS {
+                dst_psqt[b] = src_psqt[b] - pf[b] + pt[b] - pc[b];
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: `self.use_avx2` is set via `is_x86_feature_detected!("avx2")`.
+                unsafe { avx2::sub_add_avx2(src_acc, src_psqt, dst_acc, dst_psqt, wf, wt, pf, pt) };
+                return;
+            }
+            for i in 0..NNUE_TRANSFORMED_FEATURE_DIMS {
+                dst_acc[i] = src_acc[i] - wf[i] + wt[i];
+            }
+            for b in 0..NNUE_PSQT_BUCKETS {
+                dst_psqt[b] = src_psqt[b] - pf[b] + pt[b];
+            }
         }
     }
 }
@@ -545,6 +580,20 @@ fn read_affine_layer(
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    let mut weights_packed_4x8 = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    if output_dimensions > 1 && input_dimensions % 4 == 0 && output_dimensions % 8 == 0 {
+        let chunks = input_dimensions / 4;
+        weights_packed_4x8.resize(chunks * output_dimensions * 4, 0);
+        for chunk in 0..chunks {
+            for output in 0..output_dimensions {
+                let src = output * padded_input_dimensions + chunk * 4;
+                let dst = (chunk * output_dimensions + output) * 4;
+                weights_packed_4x8[dst..dst + 4].copy_from_slice(&weights[src..src + 4]);
+            }
+        }
+    }
     Ok(AffineLayer {
         input_dimensions,
         output_dimensions,
@@ -552,7 +601,274 @@ fn read_affine_layer(
         biases,
         weights,
         weights_by_input,
+        #[cfg(target_arch = "x86_64")]
+        weights_packed_4x8,
     })
+}
+
+fn transform_slice_scalar(src: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS], out: &mut [u8]) {
+    for (index, &value) in src.iter().enumerate() {
+        out[index] = value.clamp(0, 127) as u8;
+    }
+}
+
+fn forward_layers_scalar(input: &[u8; NNUE_COMBINED_FEATURE_DIMS], layer: &BucketNetwork) -> i32 {
+    let mut hidden1_raw = [0_i32; NNUE_HIDDEN1_DIMS];
+    affine_forward(input, &layer.hidden1, &mut hidden1_raw);
+    let mut hidden1 = [0_u8; NNUE_HIDDEN1_DIMS];
+    clipped_relu(&hidden1_raw, &mut hidden1);
+
+    let mut hidden2_raw = [0_i32; NNUE_HIDDEN2_DIMS];
+    affine_forward(&hidden1, &layer.hidden2, &mut hidden2_raw);
+    let mut hidden2 = [0_u8; NNUE_HIDDEN2_DIMS];
+    clipped_relu(&hidden2_raw, &mut hidden2);
+
+    affine_forward_scalar(&hidden2, &layer.output)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    use super::{
+        BucketNetwork, NNUE_COMBINED_FEATURE_DIMS, NNUE_HIDDEN1_DIMS, NNUE_HIDDEN2_DIMS,
+        NNUE_PSQT_BUCKETS, NNUE_TRANSFORMED_FEATURE_DIMS, clipped_relu,
+    };
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_feature_avx2(
+        acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        psqt: &mut [i32; NNUE_PSQT_BUCKETS],
+        w: &[i16],
+        pw: &[i32],
+    ) {
+        let mut i = 0;
+        while i < NNUE_TRANSFORMED_FEATURE_DIMS {
+            unsafe {
+                let a = _mm256_loadu_si256(acc.as_ptr().add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
+                _mm256_storeu_si256(
+                    acc.as_mut_ptr().add(i) as *mut __m256i,
+                    _mm256_add_epi16(a, b),
+                );
+            }
+            i += 16;
+        }
+        unsafe {
+            let p = _mm256_loadu_si256(psqt.as_ptr() as *const __m256i);
+            let q = _mm256_loadu_si256(pw.as_ptr() as *const __m256i);
+            _mm256_storeu_si256(psqt.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(p, q));
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn sub_add_avx2(
+        src_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        src_psqt: &[i32; NNUE_PSQT_BUCKETS],
+        dst_acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        dst_psqt: &mut [i32; NNUE_PSQT_BUCKETS],
+        wf: &[i16],
+        wt: &[i16],
+        pf: &[i32],
+        pt: &[i32],
+    ) {
+        let mut i = 0;
+        while i < NNUE_TRANSFORMED_FEATURE_DIMS {
+            unsafe {
+                let s = _mm256_loadu_si256(src_acc.as_ptr().add(i) as *const __m256i);
+                let f = _mm256_loadu_si256(wf.as_ptr().add(i) as *const __m256i);
+                let t = _mm256_loadu_si256(wt.as_ptr().add(i) as *const __m256i);
+                let d = _mm256_add_epi16(_mm256_sub_epi16(s, f), t);
+                _mm256_storeu_si256(dst_acc.as_mut_ptr().add(i) as *mut __m256i, d);
+            }
+            i += 16;
+        }
+        unsafe {
+            let s = _mm256_loadu_si256(src_psqt.as_ptr() as *const __m256i);
+            let f = _mm256_loadu_si256(pf.as_ptr() as *const __m256i);
+            let t = _mm256_loadu_si256(pt.as_ptr() as *const __m256i);
+            _mm256_storeu_si256(
+                dst_psqt.as_mut_ptr() as *mut __m256i,
+                _mm256_add_epi32(_mm256_sub_epi32(s, f), t),
+            );
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn sub_add_sub_avx2(
+        src_acc: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        src_psqt: &[i32; NNUE_PSQT_BUCKETS],
+        dst_acc: &mut [i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        dst_psqt: &mut [i32; NNUE_PSQT_BUCKETS],
+        wf: &[i16],
+        wt: &[i16],
+        wc: &[i16],
+        pf: &[i32],
+        pt: &[i32],
+        pc: &[i32],
+    ) {
+        let mut i = 0;
+        while i < NNUE_TRANSFORMED_FEATURE_DIMS {
+            unsafe {
+                let s = _mm256_loadu_si256(src_acc.as_ptr().add(i) as *const __m256i);
+                let f = _mm256_loadu_si256(wf.as_ptr().add(i) as *const __m256i);
+                let t = _mm256_loadu_si256(wt.as_ptr().add(i) as *const __m256i);
+                let c = _mm256_loadu_si256(wc.as_ptr().add(i) as *const __m256i);
+                let d = _mm256_sub_epi16(_mm256_add_epi16(_mm256_sub_epi16(s, f), t), c);
+                _mm256_storeu_si256(dst_acc.as_mut_ptr().add(i) as *mut __m256i, d);
+            }
+            i += 16;
+        }
+        unsafe {
+            let s = _mm256_loadu_si256(src_psqt.as_ptr() as *const __m256i);
+            let f = _mm256_loadu_si256(pf.as_ptr() as *const __m256i);
+            let t = _mm256_loadu_si256(pt.as_ptr() as *const __m256i);
+            let c = _mm256_loadu_si256(pc.as_ptr() as *const __m256i);
+            _mm256_storeu_si256(
+                dst_psqt.as_mut_ptr() as *mut __m256i,
+                _mm256_sub_epi32(_mm256_add_epi32(_mm256_sub_epi32(s, f), t), c),
+            );
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn transform_slice_avx2(
+        src: &[i16; NNUE_TRANSFORMED_FEATURE_DIMS],
+        out: &mut [u8],
+    ) {
+        let max_val = _mm256_set1_epi8(127);
+        let mut i = 0;
+        while i < NNUE_TRANSFORMED_FEATURE_DIMS {
+            unsafe {
+                let v0 = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(src.as_ptr().add(i + 16) as *const __m256i);
+                let packed = _mm256_packus_epi16(v0, v1);
+                let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+                let clamped = _mm256_min_epu8(ordered, max_val);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, clamped);
+            }
+            i += 32;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward_layers_avx2(
+        input: &[u8; NNUE_COMBINED_FEATURE_DIMS],
+        layer: &BucketNetwork,
+    ) -> i32 {
+        let ones16 = _mm256_set1_epi16(1);
+
+        // Hidden 1: 1024 u8 -> 16 i32 (sparse 4-byte chunk skip)
+        let mut acc0 =
+            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr() as *const __m256i) };
+        let mut acc1 =
+            unsafe { _mm256_loadu_si256(layer.hidden1.biases.as_ptr().add(8) as *const __m256i) };
+        let w1_ptr = layer.hidden1.weights_packed_4x8.as_ptr();
+        for chunk in 0..(NNUE_COMBINED_FEATURE_DIMS / 4) {
+            let offset = chunk * 4;
+            let raw = u32::from_ne_bytes([
+                input[offset],
+                input[offset + 1],
+                input[offset + 2],
+                input[offset + 3],
+            ]);
+            if raw == 0 {
+                continue;
+            }
+            let in4 = _mm256_set1_epi32(raw as i32);
+            let w_off = chunk * NNUE_HIDDEN1_DIMS * 4;
+            unsafe {
+                let w0 = _mm256_loadu_si256(w1_ptr.add(w_off) as *const __m256i);
+                let w1 = _mm256_loadu_si256(w1_ptr.add(w_off + 32) as *const __m256i);
+                let p0 = _mm256_maddubs_epi16(in4, w0);
+                let p1 = _mm256_maddubs_epi16(in4, w1);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, ones16));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, ones16));
+            }
+        }
+        let mut hidden1_raw = [0_i32; NNUE_HIDDEN1_DIMS];
+        unsafe {
+            _mm256_storeu_si256(hidden1_raw.as_mut_ptr() as *mut __m256i, acc0);
+            _mm256_storeu_si256(hidden1_raw.as_mut_ptr().add(8) as *mut __m256i, acc1);
+        }
+        let mut hidden1 = [0_u8; NNUE_HIDDEN1_DIMS];
+        clipped_relu(&hidden1_raw, &mut hidden1);
+
+        // Hidden 2: 16 u8 -> 32 i32
+        let b2_ptr = layer.hidden2.biases.as_ptr();
+        let (mut h2_0, mut h2_1, mut h2_2, mut h2_3) = unsafe {
+            (
+                _mm256_loadu_si256(b2_ptr as *const __m256i),
+                _mm256_loadu_si256(b2_ptr.add(8) as *const __m256i),
+                _mm256_loadu_si256(b2_ptr.add(16) as *const __m256i),
+                _mm256_loadu_si256(b2_ptr.add(24) as *const __m256i),
+            )
+        };
+        let w2_ptr = layer.hidden2.weights_packed_4x8.as_ptr();
+        for chunk in 0..(NNUE_HIDDEN1_DIMS / 4) {
+            let offset = chunk * 4;
+            let raw = u32::from_ne_bytes([
+                hidden1[offset],
+                hidden1[offset + 1],
+                hidden1[offset + 2],
+                hidden1[offset + 3],
+            ]);
+            if raw == 0 {
+                continue;
+            }
+            let in4 = _mm256_set1_epi32(raw as i32);
+            let w_off = chunk * NNUE_HIDDEN2_DIMS * 4;
+            unsafe {
+                let w0 = _mm256_loadu_si256(w2_ptr.add(w_off) as *const __m256i);
+                let w1 = _mm256_loadu_si256(w2_ptr.add(w_off + 32) as *const __m256i);
+                let w2 = _mm256_loadu_si256(w2_ptr.add(w_off + 64) as *const __m256i);
+                let w3 = _mm256_loadu_si256(w2_ptr.add(w_off + 96) as *const __m256i);
+                h2_0 = _mm256_add_epi32(
+                    h2_0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(in4, w0), ones16),
+                );
+                h2_1 = _mm256_add_epi32(
+                    h2_1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(in4, w1), ones16),
+                );
+                h2_2 = _mm256_add_epi32(
+                    h2_2,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(in4, w2), ones16),
+                );
+                h2_3 = _mm256_add_epi32(
+                    h2_3,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(in4, w3), ones16),
+                );
+            }
+        }
+        let mut hidden2_raw = [0_i32; NNUE_HIDDEN2_DIMS];
+        unsafe {
+            _mm256_storeu_si256(hidden2_raw.as_mut_ptr() as *mut __m256i, h2_0);
+            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(8) as *mut __m256i, h2_1);
+            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(16) as *mut __m256i, h2_2);
+            _mm256_storeu_si256(hidden2_raw.as_mut_ptr().add(24) as *mut __m256i, h2_3);
+        }
+        let mut hidden2 = [0_u8; NNUE_HIDDEN2_DIMS];
+        clipped_relu(&hidden2_raw, &mut hidden2);
+
+        // Output: 32 u8 -> 1 i32
+        unsafe {
+            let in32 = _mm256_loadu_si256(hidden2.as_ptr() as *const __m256i);
+            let w32 = _mm256_loadu_si256(layer.output.weights.as_ptr() as *const __m256i);
+            let sum32 = _mm256_madd_epi16(_mm256_maddubs_epi16(in32, w32), ones16);
+            let hi128 = _mm256_extracti128_si256::<1>(sum32);
+            let lo128 = _mm256_castsi256_si128(sum32);
+            let sum128 = _mm_add_epi32(lo128, hi128);
+            let sum64 = _mm_add_epi32(sum128, _mm_shuffle_epi32::<0b01_00_11_10>(sum128));
+            let total = _mm_cvtsi128_si32(_mm_add_epi32(
+                sum64,
+                _mm_shuffle_epi32::<0b00_00_00_01>(sum64),
+            ));
+            layer.output.biases[0] + total
+        }
+    }
 }
 
 fn affine_forward<const N: usize>(input: &[u8; N], layer: &AffineLayer, out: &mut [i32]) {
@@ -765,21 +1081,8 @@ mod tests {
         assert_eq!(parent_score, 106);
 
         let mv = parent.parse_uci_move("a0a1").unwrap();
-        let moved = parent.piece_at(mv.from()).unwrap();
-        let captured = parent.piece_at(mv.to());
-        let parent_state = parent.nnue_state().clone();
-
         let mut propagated = parent.clone();
         propagated.do_move(mv).unwrap();
-        let child_state = network.propagate_from_parent(
-            &propagated,
-            &parent_state,
-            moved,
-            mv.from(),
-            mv.to(),
-            captured,
-        );
-        propagated.replace_nnue_state(child_state);
         let (propagated_score, propagated_trace) = network.evaluate(&mut propagated).unwrap();
 
         let mut refreshed = Position::default();
@@ -809,16 +1112,6 @@ mod tests {
             network.evaluate(&mut position).unwrap();
             let mv = position.parse_uci_move(move_text).unwrap();
             position.do_move(mv).unwrap();
-            let (moved, captured, parent_state) = position.last_undo_snapshot().unwrap();
-            let child_state = network.propagate_from_parent(
-                &position,
-                parent_state,
-                moved,
-                mv.from(),
-                mv.to(),
-                captured,
-            );
-            position.replace_nnue_state(child_state);
 
             let (_, propagated_trace) = network.evaluate(&mut position).unwrap();
             let mut refreshed = Position::from_fen(&position.to_fen()).unwrap();
@@ -829,5 +1122,35 @@ mod tests {
                 "incremental NNUE mismatch after {move_text}"
             );
         }
+    }
+
+    #[test]
+    fn lazy_multistep_and_avx2_match_scalar_refresh() {
+        let fast = NnueNetwork::default_network().unwrap();
+        #[cfg(target_arch = "x86_64")]
+        let scalar = {
+            let mut net = fast.clone();
+            net.use_avx2 = false;
+            net
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let scalar = fast.clone();
+
+        let mut position = Position::default();
+        fast.prepare_position(&mut position);
+        for move_text in [
+            "h2e2", "h9g7", "h0g2", "i9h9", "e2e6", "e9e8", "e0e1", "b9c7",
+        ] {
+            let mv = position.parse_uci_move(move_text).unwrap();
+            position.do_move(mv).unwrap();
+        }
+        // Evaluates after 7 lazy moves including a king move without intermediate evals.
+        let (fast_score, fast_trace) = fast.evaluate(&mut position).unwrap();
+        let mut fresh = Position::from_fen(&position.to_fen()).unwrap();
+        let (scalar_score, scalar_trace) = scalar.evaluate(&mut fresh).unwrap();
+        assert_eq!(fast_score, scalar_score);
+        assert_eq!(fast_trace.psqt, scalar_trace.psqt);
+        assert_eq!(fast_trace.positional, scalar_trace.positional);
+        assert_eq!(fast_trace.raw, scalar_trace.raw);
     }
 }

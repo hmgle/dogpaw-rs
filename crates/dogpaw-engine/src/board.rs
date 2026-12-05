@@ -287,10 +287,10 @@ pub struct SearchPosition {
 }
 
 #[derive(Debug, Clone)]
-struct Undo {
-    mv: Move,
-    moved: Piece,
-    captured: Option<Piece>,
+pub(crate) struct Undo {
+    pub(crate) mv: Move,
+    pub(crate) moved: Piece,
+    pub(crate) captured: Option<Piece>,
     prev_halfmove_clock: u16,
     prev_fullmove_number: u16,
     prev_key: u64,
@@ -333,6 +333,7 @@ pub struct Position {
     null_move_stack: Vec<NullUndo>,
     history: Vec<HistoryEntry>,
     nnue_states: Vec<NnueAccumulatorState>,
+    nnue_ply: usize,
 }
 
 impl Default for Position {
@@ -440,6 +441,7 @@ impl Position {
             null_move_stack: Vec::new(),
             history: Vec::new(),
             nnue_states: vec![NnueAccumulatorState::default()],
+            nnue_ply: 0,
         };
         position.key = position.compute_key();
         position.history.push(HistoryEntry { key: position.key });
@@ -520,19 +522,27 @@ impl Position {
     }
 
     pub(crate) fn nnue_state(&self) -> &NnueAccumulatorState {
-        self.nnue_states.last().expect("NNUE state stack")
+        &self.nnue_states[self.nnue_ply]
     }
 
-    pub(crate) fn replace_nnue_state(&mut self, state: NnueAccumulatorState) {
-        *self.nnue_states.last_mut().expect("NNUE state stack") = state;
-    }
-
-    pub(crate) fn last_undo_snapshot(
-        &self,
-    ) -> Option<(Piece, Option<Piece>, &NnueAccumulatorState)> {
-        let undo = self.undo_stack.last()?;
-        let parent_index = self.nnue_states.len().checked_sub(2)?;
-        Some((undo.moved, undo.captured, &self.nnue_states[parent_index]))
+    pub(crate) fn nnue_parts_mut(
+        &mut self,
+    ) -> (
+        &[Option<Piece>; BOARD_LEN],
+        u128,
+        [Square; 2],
+        usize,
+        &mut [NnueAccumulatorState],
+        &[Undo],
+    ) {
+        (
+            &self.board,
+            self.occupied.as_u128(),
+            self.king_sq,
+            self.nnue_ply,
+            &mut self.nnue_states,
+            &self.undo_stack,
+        )
     }
 
     pub fn last_move(&self) -> Option<Move> {
@@ -762,10 +772,13 @@ impl Position {
         self.key ^= zobrist_side();
 
         self.side_to_move = self.side_to_move.opposite();
-        self.nnue_states.push(NnueAccumulatorState {
-            network_id: self.nnue_state().network_id,
-            ..NnueAccumulatorState::default()
-        });
+        let next_ply = self.nnue_ply + 1;
+        if next_ply < self.nnue_states.len() {
+            self.nnue_states[next_ply].computed = [false; 2];
+        } else {
+            self.nnue_states.push(NnueAccumulatorState::default());
+        }
+        self.nnue_ply = next_ply;
         self.undo_stack.push(Undo { gave_check, ..undo });
         self.history.push(HistoryEntry { key: self.key });
         Ok(())
@@ -795,8 +808,8 @@ impl Position {
         self.plies_from_null = undo.prev_plies_from_null;
         self.piece_counts = undo.prev_piece_counts;
         self.king_sq = undo.prev_king_sq;
-        debug_assert!(self.nnue_states.len() > 1);
-        self.nnue_states.pop();
+        debug_assert!(self.nnue_ply > 0);
+        self.nnue_ply -= 1;
         Some(undo.mv)
     }
 
