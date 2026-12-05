@@ -4,15 +4,32 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Fix null-move pruning material gating to use the moving side's attacking
+  material (`Rook`/`Cannon`/`Knight`) instead of pawn count; fix reverse
+  futility pruning `improving` sign and pawn-hash correction history indexing.
 - Exclude illegal pinned recaptures from SEE and check exchange king safety
   using only surviving enemy pieces, with broader make/unmake coverage.
-- Stage losing captures after quiet moves with lazy TT-move ordering and reuse
-  cached SEE results across main search, ProbCut, and quiescence search.
-- Enable singular verification from the preceding TT depth and guard
-  against nested verification; gate null moves on the moving side's attacking
-  material.
-- Search quiet checks at deep quiescence leaves and preserve immediate mates
-  beyond the eight-candidate recursive limit, including draw-clock handling.
+- Stage losing captures after quiet moves with lazy TT-move ordering, lazy
+  stable move selection, threshold-gated quiet threat checks, and cached SEE
+  results across main search, ProbCut, and quiescence search.
+- Optimize board and move-generation hot paths with bitboard piece iteration,
+  pseudo-attack prefilters, pin/discovery-free legality bypasses, O(1) cached
+  `side_in_check`, specialized king-attack after-move paths, and bitboard
+  TT-move validation.
+- Replace eager per-move NNUE accumulator copies with lazy dirty-stack
+  propagation, 64-byte aligned weights/accumulators, and runtime-dispatched
+  AVX2 SIMD inference (fused ClippedReLU + LUT NNZ scan, 2x-unrolled hidden1,
+  in-register hidden2/output) with exact scalar fallback for Wasm/non-AVX2.
+- Compact transposition-table entries to 16-byte lockless XOR-keyed entries
+  (64-byte single-cache-line clusters, 2x capacity per MB), narrow search
+  heuristics to `i16` thread-local tables with batched stop checks, and add
+  Lazy SMP multi-threaded search scaling.
+- Upgrade singular extensions to Stockfish-style `excluded_moves` verification,
+  fail-soft TT/NMP cutoffs, internal iterative reduction (IIR), and
+  Xiangqi-calibrated pruning/LMR; search quiet checks at deep quiescence leaves
+  while preserving immediate mates beyond the eight-candidate recursive limit.
+- Remove unused dependencies (`anyhow` in `dogpaw-engine`), dead code, and
+  host-target Wasm manifest warnings.
 
 ## [0.2.1] - 2026-09-08
 
