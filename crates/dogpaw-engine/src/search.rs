@@ -896,8 +896,8 @@ struct SearchContext {
     seldepth: u8,
     killers: [[Move; 2]; MAX_KILLER_PLY],
     evals: [i32; MAX_KILLER_PLY],
+    excluded_moves: [Move; MAX_KILLER_PLY],
     pending_global_nodes: u64,
-    singular_verification: bool,
     #[cfg(test)]
     singular_extensions: u64,
     #[cfg(test)]
@@ -949,8 +949,8 @@ impl SearchContext {
             seldepth: 0,
             killers: [[Move::NONE; 2]; MAX_KILLER_PLY],
             evals: [i32::MIN; MAX_KILLER_PLY],
+            excluded_moves: [Move::NONE; MAX_KILLER_PLY],
             pending_global_nodes: 0,
-            singular_verification: false,
             #[cfg(test)]
             singular_extensions: 0,
             #[cfg(test)]
@@ -1004,7 +1004,7 @@ impl SearchContext {
     fn corrected_static_eval(&self, position: &Position, raw: i32) -> i32 {
         raw + self
             .heuristics
-            .correction_score(position.key(), position.side_to_move())
+            .correction_score(position.pawn_hash(), position.side_to_move())
             / 16
     }
 
@@ -2000,7 +2000,7 @@ impl Searcher {
         let correction = if guard.correction_history.is_empty() {
             0
         } else {
-            guard.correction_score(position.key(), position.side_to_move()) / 16
+            guard.correction_score(position.pawn_hash(), position.side_to_move()) / 16
         };
         (raw, raw + correction)
     }
@@ -2056,31 +2056,44 @@ fn negamax(
             static_eval_pair_for_node(position, context, None).1
         };
     }
+    let excluded_move = context.excluded_moves[ply as usize];
+    let in_singular = !excluded_move.is_none();
     if in_check {
         depth += 1;
     }
-    let (mut tt_move, tt_score, tt_bound, tt_depth, tt_eval) =
-        if let Some(entry) = context.searcher.tt_probe(key) {
-            context.tthits += 1;
-            let tt_score = tt_score_to_value(entry.score, ply);
-            if entry.depth >= depth as i16 && !pv_node {
+    let (tt_move, tt_score, tt_bound, tt_depth, tt_eval) = if in_singular {
+        (Move::NONE, 0, Bound::Upper, 0, None)
+    } else if let Some(entry) = context.searcher.tt_probe(key) {
+        context.tthits += 1;
+        let tt_score = tt_score_to_value(entry.score, ply);
+        if !pv_node {
+            if entry.depth >= depth as i16 {
                 match entry.bound {
                     Bound::Exact => return tt_score,
-                    Bound::Lower if tt_score >= beta => return beta,
-                    Bound::Upper if tt_score <= alpha => return alpha,
+                    Bound::Lower if tt_score >= beta => return tt_score,
+                    Bound::Upper if tt_score <= alpha => return tt_score,
                     _ => {}
                 }
+            } else if !root_node
+                && depth >= 5
+                && beta.abs() < MATE_SCORE
+                && matches!(entry.bound, Bound::Lower)
+                && entry.depth + 2 >= depth as i16
+                && tt_score >= beta + 90
+            {
+                return tt_score;
             }
-            (
-                entry.best_move,
-                tt_score,
-                entry.bound,
-                entry.depth,
-                entry.has_eval.then_some(entry.eval),
-            )
-        } else {
-            (Move::NONE, 0, Bound::Upper, 0, None)
-        };
+        }
+        (
+            entry.best_move,
+            tt_score,
+            entry.bound,
+            entry.depth,
+            entry.has_eval.then_some(entry.eval),
+        )
+    } else {
+        (Move::NONE, 0, Bound::Upper, 0, None)
+    };
 
     if depth <= 0 {
         return qsearch(
@@ -2105,65 +2118,47 @@ fn negamax(
     let mut static_eval = None;
     let mut improving = false;
     let mut futility_pruning = false;
-    if !root_node && !pv_node && !in_check {
+    if !root_node && !in_check && !in_singular {
         let (raw_eval, corrected_eval) = static_eval_pair_for_node(position, context, tt_eval);
         static_eval_raw = Some(raw_eval);
         static_eval = Some(corrected_eval);
         context.record_eval(ply, corrected_eval);
         improving = context.improving(ply, corrected_eval);
 
-        if depth <= 3 {
-            let razoring_margin = 300 + 200 * depth;
-            if corrected_eval + razoring_margin < alpha {
-                if depth == 1 {
-                    return qsearch(
-                        position,
-                        context,
-                        alpha,
-                        beta,
-                        ply,
-                        QSEARCH_CHECK_BUDGET,
-                        pv,
-                        true,
-                    );
-                }
-                let q_score = qsearch(
-                    position,
-                    context,
-                    alpha,
-                    beta,
-                    ply,
-                    QSEARCH_CHECK_BUDGET,
-                    pv,
-                    true,
-                );
-                if q_score < alpha {
-                    return q_score;
+        if !pv_node {
+            if depth <= 3 {
+                let razoring_margin = 300 + 200 * depth;
+                if corrected_eval + razoring_margin < alpha {
+                    let q_score = qsearch(position, context, alpha, beta, ply, 0, pv, true);
+                    if depth == 1 || q_score < alpha {
+                        return q_score;
+                    }
                 }
             }
-        }
 
-        let mut rfp_margin = 80 * depth;
-        if improving {
-            rfp_margin += 40;
-        }
-        if depth <= 5 && corrected_eval - rfp_margin >= beta {
-            return corrected_eval;
-        }
-
-        if depth <= 3 && alpha.abs() < MATE_SCORE {
-            let mut futility_margin = 180 * depth;
+            let mut rfp_margin = 90 * depth;
             if improving {
-                futility_margin += 40;
+                rfp_margin -= 35;
             }
-            if corrected_eval + futility_margin <= alpha {
-                futility_pruning = true;
+            if depth <= 5 && beta.abs() < MATE_SCORE && corrected_eval - rfp_margin >= beta {
+                return corrected_eval - rfp_margin;
+            }
+
+            if depth <= 3 && alpha.abs() < MATE_SCORE {
+                let mut futility_margin = 180 * depth;
+                if improving {
+                    futility_margin += 40;
+                }
+                if corrected_eval + futility_margin <= alpha {
+                    futility_pruning = true;
+                }
             }
         }
     }
 
     if !root_node
         && !pv_node
+        && !in_singular
         && allow_null_move
         && !in_check
         && ply > 0
@@ -2180,7 +2175,8 @@ fn negamax(
         static_eval_raw = Some(raw_eval);
         static_eval = Some(corrected_eval);
         if corrected_eval >= beta {
-            let reduction = (3 + depth / 6).min(depth - 1);
+            let reduction =
+                (3 + depth / 5 + ((corrected_eval - beta) / 250).clamp(0, 2)).min(depth - 1);
             let mut null_pv = PvLine::new();
             position.do_null_move();
             let score = -negamax(
@@ -2195,7 +2191,11 @@ fn negamax(
                 &mut null_pv,
             );
             position.undo_null_move();
+            if context.should_stop() {
+                return 0;
+            }
             if score >= beta {
+                let null_score = if score >= MATE_SCORE { beta } else { score };
                 if depth >= 8 {
                     let mut verify_pv = PvLine::new();
                     let verify = negamax(
@@ -2209,48 +2209,21 @@ fn negamax(
                         false,
                         &mut verify_pv,
                     );
+                    if context.should_stop() {
+                        return 0;
+                    }
                     if verify >= beta {
-                        return beta;
+                        return null_score;
                     }
                 } else {
-                    return beta;
+                    return null_score;
                 }
             }
         }
     }
 
-    if !root_node && !in_check && tt_move.is_none() && depth >= 5 {
-        let iid_depth = if pv_node { depth - 2 } else { depth / 2 };
-        if iid_depth > 0 && iid_depth < depth {
-            let mut iid_pv = PvLine::new();
-            let _ = negamax(
-                position,
-                context,
-                iid_depth,
-                alpha,
-                beta,
-                ply,
-                prev_move,
-                true,
-                &mut iid_pv,
-            );
-            if context.should_stop() {
-                return 0;
-            }
-            if let Some(&pv_move) = iid_pv.first() {
-                if position.is_pseudo_legal(pv_move) {
-                    tt_move = pv_move;
-                }
-            }
-            if let Some(entry) = context.searcher.tt_probe(key) {
-                if !entry.best_move.is_none() {
-                    tt_move = entry.best_move;
-                }
-            }
-        }
-    }
-
-    if !root_node && !pv_node && !in_check && depth >= 4 && beta.abs() < MATE_SCORE {
+    if !root_node && !pv_node && !in_singular && !in_check && depth >= 4 && beta.abs() < MATE_SCORE
+    {
         let static_eval = static_eval.unwrap_or_else(|| {
             let (raw_eval, corrected_eval) = static_eval_pair_for_node(position, context, tt_eval);
             static_eval_raw = Some(raw_eval);
@@ -2312,15 +2285,8 @@ fn negamax(
         }
     }
 
-    if !root_node && !pv_node && depth >= 5 && beta.abs() < MATE_SCORE {
-        if let Some(entry) = context.searcher.tt_probe(key) {
-            if matches!(entry.bound, Bound::Lower) && entry.depth + 2 >= depth as i16 {
-                let tt_score = tt_score_to_value(entry.score, ply);
-                if tt_score >= beta + 90 {
-                    return tt_score;
-                }
-            }
-        }
+    if !root_node && !in_check && !in_singular && tt_move.is_none() && depth >= 5 {
+        depth -= 1;
     }
 
     let mut best_move = Move::NONE;
@@ -2356,6 +2322,9 @@ fn negamax(
             break;
         }
         let mv = entry.mv;
+        if mv == excluded_move {
+            continue;
+        }
         let move_piece = entry.piece;
         let captured_kind = entry.captured_kind;
         let is_quiet = captured_kind.is_none();
@@ -2397,26 +2366,45 @@ fn negamax(
             }
         }
 
-        let extension = if mv == tt_move
+        let mut extension = 0;
+        if mv == tt_move
             && ENABLE_SINGULAR_EXTENSION
-            && !context.singular_verification
-            && depth >= 7
+            && !in_singular
             && !root_node
             && !in_check
-            && !pv_node
-            && matches!(tt_bound, Bound::Exact)
-            && tt_depth >= depth as i16 - 1
+            && depth >= 8
+            && matches!(tt_bound, Bound::Lower | Bound::Exact)
+            && tt_depth >= depth as i16 - 3
             && tt_score.abs() < MATE_SCORE
-            && singular_extension(position, context, tt_move, tt_score, depth, ply)
+            && tt_score >= alpha - 60
         {
-            #[cfg(test)]
-            {
-                context.singular_extensions += 1;
+            let singular_beta = (tt_score - (32 + 8 * depth)).max(-MATE_SCORE + 1);
+            let singular_depth = (depth - 1) / 2;
+            context.excluded_moves[ply as usize] = tt_move;
+            let mut singular_pv = PvLine::new();
+            let singular_score = negamax(
+                position,
+                context,
+                singular_depth,
+                singular_beta - 1,
+                singular_beta,
+                ply,
+                prev_move,
+                false,
+                &mut singular_pv,
+            );
+            context.excluded_moves[ply as usize] = Move::NONE;
+            if context.should_stop() {
+                break;
             }
-            1
-        } else {
-            0
-        };
+            if singular_score < singular_beta {
+                #[cfg(test)]
+                {
+                    context.singular_extensions += 1;
+                }
+                extension = 1;
+            }
+        }
         if context.should_stop() {
             break;
         }
@@ -2442,27 +2430,35 @@ fn negamax(
             let mut reduced = false;
             if depth >= 3 && searched_index >= 3 && is_quiet && !in_check {
                 let mut reduction = lmr_reduction(depth, searched_index as i32);
-                if special_quiet && reduction > 0 {
+                if special_quiet {
                     reduction -= 1;
                 }
-                if quiet_score > 200 && reduction > 0 {
+                if mv == countermove {
                     reduction -= 1;
-                } else if quiet_score < -150 {
+                }
+                if gives_check {
+                    reduction -= 1;
+                }
+                if improving {
+                    reduction -= 1;
+                } else if !pv_node && quiet_score <= 0 {
                     reduction += 1;
                 }
-                if mv == countermove && reduction > 0 {
-                    reduction -= 1;
+                reduction -= (quiet_score / 4096).clamp(-1, 1);
+                reduction = reduction.clamp(0, (depth - 2).max(0));
+                if reduction > 0 {
+                    search_depth = (depth - 1 - reduction).max(1);
+                    reduced = true;
                 }
-                if gives_check && reduction > 0 {
-                    reduction -= 1;
-                }
-                if improving && reduction > 0 {
-                    reduction -= 1;
-                }
-                if reduction >= depth - 1 {
-                    reduction = depth - 2;
-                }
-                search_depth = (depth - 1 - reduction).max(0);
+            } else if !pv_node
+                && !in_check
+                && !is_quiet
+                && !gives_check
+                && entry.see_score < 0
+                && depth >= 4
+                && searched_index >= 4
+            {
+                search_depth = (depth - 2).max(1);
                 reduced = true;
             }
 
@@ -2567,36 +2563,41 @@ fn negamax(
         return 0;
     }
     *pv = best_pv;
-    let bound = if best_score <= original_alpha {
-        Bound::Upper
-    } else if best_score >= beta {
-        Bound::Lower
-    } else {
-        Bound::Exact
-    };
-    context.searcher.tt_store(
-        key,
-        depth as i16,
-        value_to_tt_score(best_score, ply),
-        static_eval_raw,
-        best_move,
-        bound,
-        tt_age,
-    );
-
-    if !in_check && !matches!(bound, Bound::Lower) && beta.abs() < MATE_SCORE {
-        let raw_eval = static_eval_raw
-            .unwrap_or_else(|| static_eval_pair_for_node(position, context, tt_eval).0);
-        let delta = best_score - raw_eval;
-        let mut bonus = delta * depth.max(1);
-        if bonus > 0 {
-            bonus = bonus.min(96);
+    if !in_singular {
+        let bound = if best_score <= original_alpha {
+            Bound::Upper
+        } else if best_score >= beta {
+            Bound::Lower
         } else {
-            bonus = bonus.max(-96);
+            Bound::Exact
+        };
+        context.searcher.tt_store(
+            key,
+            depth as i16,
+            value_to_tt_score(best_score, ply),
+            static_eval_raw,
+            best_move,
+            bound,
+            tt_age,
+        );
+
+        let quiet_best = best_move.is_none() || position.piece_at(best_move.to()).is_none();
+        if !in_check && quiet_best && best_score.abs() < MATE_SCORE {
+            let raw_eval = static_eval_raw
+                .unwrap_or_else(|| static_eval_pair_for_node(position, context, tt_eval).0);
+            let bound_compatible = match bound {
+                Bound::Exact => true,
+                Bound::Lower => best_score > raw_eval,
+                Bound::Upper => best_score < raw_eval,
+            };
+            if bound_compatible {
+                let delta = (best_score - raw_eval).clamp(-256, 256);
+                let bonus = (delta * depth.max(1) / 2).clamp(-128, 128);
+                context
+                    .heuristics
+                    .update_correction(position.pawn_hash(), side_to_move, bonus);
+            }
         }
-        context
-            .heuristics
-            .update_correction(key, side_to_move, bonus);
     }
     best_score
 }
@@ -3336,53 +3337,6 @@ fn lmr_table() -> &'static [[u8; LMR_TABLE_SIZE]; LMR_TABLE_SIZE] {
         }
         table
     })
-}
-
-fn singular_extension(
-    position: &mut Position,
-    context: &mut SearchContext,
-    tt_move: Move,
-    tt_score: i32,
-    depth: i32,
-    ply: u8,
-) -> bool {
-    if tt_move.is_none() || depth < 7 {
-        return false;
-    }
-
-    let singular_beta = tt_score - (35 + 10 * depth);
-    let reduced_depth = (depth / 2).max(1);
-    let moves = position.generate_legal_moves_mut(false);
-    let previous_verification = context.singular_verification;
-    context.singular_verification = true;
-    let mut singular = true;
-    for mv in moves {
-        if mv == tt_move {
-            continue;
-        }
-
-        position.do_move_unchecked(mv).expect("legal move");
-        let mut child_pv = PvLine::new();
-        let score = -negamax(
-            position,
-            context,
-            reduced_depth,
-            -singular_beta,
-            -singular_beta + 1,
-            ply + 1,
-            Some(mv),
-            false,
-            &mut child_pv,
-        );
-        position.undo_move();
-
-        if context.should_stop() || score >= singular_beta {
-            singular = false;
-            break;
-        }
-    }
-    context.singular_verification = previous_verification;
-    singular
 }
 
 fn sort_root_lines(lines: &mut [RootLine]) {
@@ -4191,15 +4145,15 @@ mod tests {
         let searcher = Searcher::without_default_network();
         let mut position = Position::from_fen("4k4/9/9/9/4p4/9/9/9/r8/R4K3 w - - 0 1").unwrap();
         let capture = position.parse_uci_move("a0a1").unwrap();
-        searcher.tt_store(position.key(), 6, 1120, None, capture, Bound::Exact, 0);
+        searcher.tt_store(position.key(), 6, 1120, None, capture, Bound::Lower, 0);
         let mut context = test_search_context(&searcher, Some(200_000));
         let mut pv = PvLine::new();
         let _ = negamax(
             &mut position,
             &mut context,
-            7,
-            1499,
-            1500,
+            8,
+            1119,
+            1120,
             1,
             None,
             false,
@@ -4207,26 +4161,32 @@ mod tests {
         );
         assert!(!context.should_stop());
         assert!(context.singular_extensions > 0);
-        assert!(!context.singular_verification);
+        assert_eq!(context.excluded_moves[1], Move::NONE);
         assert_eq!(pv.first(), Some(&capture));
     }
 
     #[test]
     fn singular_verification_stops_without_leaking_its_guard() {
         let searcher = Searcher::without_default_network();
-        let mut position = Position::default();
+        let mut position = Position::from_fen("4k4/9/9/9/4p4/9/9/9/r8/R4K3 w - - 0 1").unwrap();
         let before = position.to_fen();
-        let mv = position.legal_moves()[0];
-        let mut context = test_search_context(&searcher, Some(1));
-        assert!(!singular_extension(
+        let capture = position.parse_uci_move("a0a1").unwrap();
+        searcher.tt_store(position.key(), 6, 1120, None, capture, Bound::Lower, 0);
+        let mut context = test_search_context(&searcher, Some(2));
+        let mut pv = PvLine::new();
+        let _ = negamax(
             &mut position,
             &mut context,
-            mv,
-            100,
-            7,
-            1
-        ));
-        assert!(!context.singular_verification);
+            8,
+            1119,
+            1120,
+            1,
+            None,
+            false,
+            &mut pv,
+        );
+        assert!(context.should_stop());
+        assert_eq!(context.excluded_moves[1], Move::NONE);
         assert_eq!(position.to_fen(), before);
     }
 

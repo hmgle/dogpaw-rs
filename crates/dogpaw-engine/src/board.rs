@@ -549,27 +549,6 @@ impl Position {
         self.undo_stack.last().map(|undo| undo.mv)
     }
 
-    pub(crate) fn is_pseudo_legal(&self, mv: Move) -> bool {
-        if mv.is_none() {
-            return false;
-        }
-        let from = mv.from();
-        let to = mv.to();
-        let Some(piece) = self.piece_at(from) else {
-            return false;
-        };
-        if piece.color != self.side_to_move {
-            return false;
-        }
-        if self
-            .piece_at(to)
-            .is_some_and(|target| target.color == self.side_to_move)
-        {
-            return false;
-        }
-        self.piece_attacks_square(piece, from, to)
-    }
-
     pub(crate) fn previous_move_contexts(
         &self,
     ) -> (Option<Piece>, Option<Square>, Option<Piece>, Option<Square>) {
