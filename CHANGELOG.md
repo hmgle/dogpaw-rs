@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+- Exclude illegal pinned recaptures from SEE and check exchange king safety
+  using only surviving enemy pieces, with broader make/unmake coverage.
+- Stage losing captures after quiet moves with lazy TT-move ordering and reuse
+  cached SEE results across main search, ProbCut, and quiescence search.
+- Enable singular verification from the preceding TT depth and guard
+  against nested verification; gate null moves on the moving side's attacking
+  material.
+- Search quiet checks at deep quiescence leaves and preserve immediate mates
+  beyond the eight-candidate recursive limit, including draw-clock handling.
+
 ## [0.2.1] - 2026-09-08
 
 - Recompute SEE attackers after each exchange so disappearing cannon
@@ -27,17 +39,6 @@ All notable changes to this project are documented in this file.
   same position to quiescence at depth exhaustion or razoring.
 - Check in `tools/validate_equivalence.py` so behavior-preserving changes
   gate on fixed-depth equivalence from a fresh checkout.
-
-## [Unreleased]
-
-- Exclude illegal pinned recaptures from SEE and check exchange king safety
-  using only surviving enemy pieces, with broader make/unmake coverage.
-- Stage losing captures after quiet moves and reuse cached SEE results for
-  capture pruning while counting searched moves separately from candidates.
-- Enable singular verification from the preceding TT depth and guard
-  against nested verification; gate null moves on the moving side's material.
-- Search quiet checks at deep quiescence leaves and preserve immediate mates
-  beyond the eight-candidate recursive limit, including draw-clock handling.
 
 ## [0.2.0] - 2026-09-05
 

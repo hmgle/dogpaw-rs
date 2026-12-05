@@ -608,11 +608,18 @@ struct MoveEntry {
     order_score: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovePickerStage {
+    Captures,
+    Quiets,
+    Done,
+}
+
 struct MainMovePicker {
     moves: SmallVec<[MoveEntry; 128]>,
     bad_captures: SmallVec<[MoveEntry; 32]>,
     tt_move: Move,
-    quiets_generated: bool,
+    stage: MovePickerStage,
     index: usize,
 }
 
@@ -627,29 +634,23 @@ impl MainMovePicker {
         let mut picker = Self {
             moves: SmallVec::new(),
             bad_captures: SmallVec::new(),
-            tt_move,
-            quiets_generated: in_check,
+            tt_move: Move::NONE,
+            stage: MovePickerStage::Captures,
             index: 0,
         };
 
         if in_check {
             let moves = position.generate_legal_moves_mut(false);
             picker.push_ordered(position, moves, tt_move, context, order_context, false);
+            picker.stage = MovePickerStage::Done;
             return picker;
         }
 
         if !tt_move.is_none() && position.is_legal(tt_move) {
+            picker.tt_move = tt_move;
             picker.push_tt_move(position, tt_move, context, order_context);
         }
-
-        let mut captures = position.generate_legal_moves_mut(true);
-        captures.retain(|mv| *mv != tt_move);
-        picker.push_ordered(position, captures, Move::NONE, context, order_context, true);
         picker
-    }
-
-    fn is_empty(&self) -> bool {
-        self.moves.is_empty()
     }
 
     fn next(
@@ -658,28 +659,31 @@ impl MainMovePicker {
         context: &SearchContext,
         order_context: &MoveOrderContext,
     ) -> Option<MoveEntry> {
-        if self.index == self.moves.len() && !self.quiets_generated {
-            self.append_quiets(position, context, order_context);
-        }
-        if self.index >= self.moves.len() {
-            return None;
+        while self.index >= self.moves.len() {
+            match self.stage {
+                MovePickerStage::Captures => {
+                    let mut captures = position.generate_legal_moves_mut(true);
+                    if !self.tt_move.is_none() {
+                        captures.retain(|mv| *mv != self.tt_move);
+                    }
+                    self.push_ordered(position, captures, Move::NONE, context, order_context, true);
+                    self.stage = MovePickerStage::Quiets;
+                }
+                MovePickerStage::Quiets => {
+                    let mut quiets = position.generate_legal_quiets_mut();
+                    if !self.tt_move.is_none() {
+                        quiets.retain(|mv| *mv != self.tt_move);
+                    }
+                    self.push_ordered(position, quiets, Move::NONE, context, order_context, false);
+                    self.moves.extend(self.bad_captures.drain(..));
+                    self.stage = MovePickerStage::Done;
+                }
+                MovePickerStage::Done => return None,
+            }
         }
         let entry = self.moves[self.index];
         self.index += 1;
         Some(entry)
-    }
-
-    fn append_quiets(
-        &mut self,
-        position: &mut Position,
-        context: &SearchContext,
-        order_context: &MoveOrderContext,
-    ) {
-        let mut quiets = position.generate_legal_quiets_mut();
-        quiets.retain(|mv| *mv != self.tt_move);
-        self.push_ordered(position, quiets, Move::NONE, context, order_context, false);
-        self.moves.extend(self.bad_captures.drain(..));
-        self.quiets_generated = true;
     }
 
     fn push_tt_move(
@@ -717,7 +721,9 @@ impl MainMovePicker {
             .into_iter()
             .map(|mv| main_move_entry(position, mv, tt_move, &heuristics, order_context))
             .collect::<SmallVec<[_; 128]>>();
-        entries.sort_by_key(|entry| Reverse(entry.order_score));
+        if entries.len() > 1 {
+            entries.sort_by_key(|entry| Reverse(entry.order_score));
+        }
         for entry in entries {
             if defer_bad_captures && entry.see_score < 0 {
                 self.bad_captures.push(entry);
@@ -2042,7 +2048,6 @@ fn negamax(
             alpha,
             beta,
             ply,
-            prev_move,
             QSEARCH_CHECK_BUDGET,
             pv,
             true,
@@ -2076,7 +2081,6 @@ fn negamax(
                         alpha,
                         beta,
                         ply,
-                        prev_move,
                         QSEARCH_CHECK_BUDGET,
                         pv,
                         true,
@@ -2088,7 +2092,6 @@ fn negamax(
                     alpha,
                     beta,
                     ply,
-                    prev_move,
                     QSEARCH_CHECK_BUDGET,
                     pv,
                     true,
@@ -2214,17 +2217,10 @@ fn negamax(
         });
         let probcut_beta = beta + 110;
         if static_eval >= beta - 60 {
-            let mut capture_moves = position.generate_legal_moves_mut(true);
-            order_moves(
-                position,
-                &mut capture_moves,
-                tt_move,
-                context,
-                ply,
-                prev_move,
-            );
-            for mv in capture_moves {
-                if !position.see_sign_legal_capture(mv, 0) {
+            let raw_captures = position.generate_legal_moves_mut(true);
+            let capture_moves = order_captures_with_see(position, raw_captures, tt_move, context);
+            for (mv, see_score) in capture_moves {
+                if see_score < 0 {
                     continue;
                 }
                 position
@@ -2238,7 +2234,6 @@ fn negamax(
                     -probcut_beta,
                     -probcut_beta + 1,
                     ply + 1,
-                    Some(mv),
                     0,
                     &mut child_pv,
                     false,
@@ -2311,15 +2306,6 @@ fn negamax(
         ply,
     };
     let mut move_picker = MainMovePicker::new(position, tt_move, context, &order_context, in_check);
-    if move_picker.is_empty() {
-        if in_check {
-            return -MATE + ply as i32;
-        }
-        move_picker.append_quiets(position, context, &order_context);
-        if move_picker.is_empty() {
-            return -MATE + i32::from(ply);
-        }
-    }
 
     // `searched_count` is the number of moves that reached a child search;
     // `quiet_count` counts quiet candidates seen by LMP, including skipped ones.
@@ -2583,7 +2569,6 @@ fn qsearch(
     mut alpha: i32,
     beta: i32,
     ply: u8,
-    prev_move: Option<Move>,
     checks_left: u8,
     pv: &mut PvLine,
     terminal_checked: bool,
@@ -2652,7 +2637,7 @@ fn qsearch(
             return -MATE + ply as i32;
         }
 
-        order_moves(position, &mut evasions, tt_move, context, ply, prev_move);
+        order_moves(position, &mut evasions, tt_move, context, ply);
         let mut best_score = -INF;
         let mut best_move = Move::NONE;
         let mut best_pv = PvLine::new();
@@ -2669,7 +2654,6 @@ fn qsearch(
                 -beta,
                 -alpha,
                 ply + 1,
-                Some(mv),
                 checks_left.saturating_sub(1),
                 &mut child_pv,
                 false,
@@ -2731,18 +2715,18 @@ fn qsearch(
     }
     alpha = alpha.max(stand_pat);
 
-    let mut moves = position.generate_legal_moves_mut(true);
+    let raw_captures = position.generate_legal_moves_mut(true);
     // Stalemate was already ruled out at entry, so empty captures here mean
     // only quiet moves remain; they are unsearchable without check budget.
-    if moves.is_empty() && checks_left == 0 {
+    if raw_captures.is_empty() && checks_left == 0 {
         pv.clear();
         return stand_pat;
     }
 
-    order_qsearch_captures(position, &mut moves, tt_move, context);
+    let moves = order_captures_with_see(position, raw_captures, tt_move, context);
     if stand_pat >= beta - 110 {
-        for &mv in &moves {
-            if !position.see_sign_legal_capture(mv, 0) {
+        for &(mv, see_score) in &moves {
+            if see_score < 0 {
                 continue;
             }
             position.do_move_unchecked(mv).expect("legal capture");
@@ -2754,7 +2738,6 @@ fn qsearch(
                 -(beta + 110),
                 -(beta + 109),
                 ply + 1,
-                Some(mv),
                 checks_left.saturating_sub(1),
                 &mut child_pv,
                 false,
@@ -2780,24 +2763,18 @@ fn qsearch(
     let mut best_score = stand_pat;
     let mut best_move = Move::NONE;
     let mut best_pv = PvLine::new();
-    for mv in moves {
+    for (mv, see_score) in moves {
         if context.should_stop() {
             break;
         }
-        let gives_check = position.gives_check(mv);
-        let see_safe = position.see_sign_legal_capture(mv, 0);
-        if !gives_check && !see_safe {
+        // SEE excludes illegal recaptures, so any immediate mating capture
+        // has no legal recapture and therefore a positive SEE score.
+        if see_score < 0 {
             continue;
         }
         position
-            .do_move_with_check_hint(mv, gives_check)
+            .do_move_with_check_hint(mv, position.gives_check(mv))
             .expect("legal capture");
-        // SEE can count pinned defenders against a mating capture. Confirm
-        // that there is a legal evasion before discarding a checking sacrifice.
-        if !see_safe && position.has_legal_moves() {
-            position.undo_move();
-            continue;
-        }
         context.propagate_move(position, mv);
         let mut child_pv = PvLine::new();
         let score = -qsearch(
@@ -2806,7 +2783,6 @@ fn qsearch(
             -beta,
             -alpha,
             ply + 1,
-            Some(mv),
             checks_left.saturating_sub(1),
             &mut child_pv,
             false,
@@ -2833,14 +2809,7 @@ fn qsearch(
     }
     if checks_left > 0 && alpha < beta {
         let mut quiet_checks = position.generate_legal_quiet_checks_mut();
-        order_moves(
-            position,
-            &mut quiet_checks,
-            Move::NONE,
-            context,
-            ply,
-            prev_move,
-        );
+        order_moves(position, &mut quiet_checks, Move::NONE, context, ply);
         for (index, mv) in quiet_checks.into_iter().enumerate() {
             if context.should_stop() {
                 break;
@@ -2867,7 +2836,6 @@ fn qsearch(
                 -beta,
                 -alpha,
                 ply + 1,
-                Some(mv),
                 0,
                 &mut child_pv,
                 false,
@@ -2932,8 +2900,10 @@ fn order_moves(
     tt_move: Move,
     context: &SearchContext,
     ply: u8,
-    _prev_move: Option<Move>,
 ) {
+    if moves.len() <= 1 {
+        return;
+    }
     let killers = context.killer_pair(ply);
     let side = position.side_to_move();
     let (prev_piece, prev_to, prev2_piece, prev2_to) = position.previous_move_contexts();
@@ -3080,31 +3050,48 @@ fn main_move_entry(
     }
 }
 
-fn order_qsearch_captures(
+fn order_captures_with_see(
     position: &Position,
-    moves: &mut [Move],
+    moves: MoveList,
     tt_move: Move,
     context: &SearchContext,
-) {
-    let heuristics = context.searcher.heuristics.lock();
-    moves.sort_by_cached_key(|mv| {
-        let mut score = 0_i32;
-        if *mv == tt_move {
-            score += 100_000;
-        }
-        let Some(captured) = position.piece_at(mv.to()) else {
-            return -score;
+) -> SmallVec<[(Move, i32); 32]> {
+    if moves.is_empty() {
+        return SmallVec::new();
+    }
+    if moves.len() == 1 {
+        let mv = moves[0];
+        let see_score = match (position.piece_at(mv.from()), position.piece_at(mv.to())) {
+            (Some(moved), Some(captured)) => {
+                capture_order_see_score(position, moved, mv, captured.kind)
+            }
+            _ => 0,
         };
-        let moved = position.piece_at(mv.from()).expect("capture piece");
-        let see_score = capture_order_see_score(position, moved, *mv, captured.kind);
-        score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
-            + see_score * 4
-            + heuristics.capture_history_score(moved, *mv, captured.kind) * 2;
-        if see_score < 0 {
-            score += see_score * 8;
-        }
-        -score
-    });
+        let mut out = SmallVec::new();
+        out.push((mv, see_score));
+        return out;
+    }
+    let heuristics = context.searcher.heuristics.lock();
+    let mut scored: SmallVec<[(Move, i32, i32); 32]> = moves
+        .into_iter()
+        .map(|mv| {
+            let mut score = if mv == tt_move { 100_000 } else { 0 };
+            let Some(captured) = position.piece_at(mv.to()) else {
+                return (mv, 0, score);
+            };
+            let moved = position.piece_at(mv.from()).expect("capture piece");
+            let see_score = capture_order_see_score(position, moved, mv, captured.kind);
+            score += 20_000 + piece_value(captured.kind) * 16 - piece_value(moved.kind) / 8
+                + see_score * 4
+                + heuristics.capture_history_score(moved, mv, captured.kind) * 2;
+            if see_score < 0 {
+                score += see_score * 8;
+            }
+            (mv, see_score, score)
+        })
+        .collect();
+    scored.sort_by_key(|&(_, _, score)| Reverse(score));
+    scored.into_iter().map(|(mv, see, _)| (mv, see)).collect()
 }
 
 fn capture_order_see_score(
@@ -3180,12 +3167,18 @@ fn non_pawn_material_for(position: &Position, side: Color) -> i32 {
     .sum()
 }
 
+fn attacking_material_for(position: &Position, side: Color) -> i32 {
+    let counts = &position.piece_counts()[side.index()];
+    piece_value(PieceKind::Rook) * i32::from(counts[PieceKind::Rook.index()])
+        + piece_value(PieceKind::Cannon) * i32::from(counts[PieceKind::Cannon.index()])
+        + piece_value(PieceKind::Knight) * i32::from(counts[PieceKind::Knight.index()])
+}
+
 fn null_move_material_ok(position: &Position) -> bool {
-    // Zugzwang is common in sparse Xiangqi endings; require enough pawn or
-    // non-pawn material before assuming a pass is useful.
-    let side = position.side_to_move();
-    let pawns = position.piece_counts()[side.index()][PieceKind::Pawn.index()];
-    pawns >= 2 || non_pawn_material_for(position, side) >= 1_800
+    // Zugzwang is common in Xiangqi endings without attacking pieces (pawn-only,
+    // defender-only, or lone minor piece endings). Require at least a rook or
+    // two minor attacking pieces (knights/cannons) for the side to move.
+    attacking_material_for(position, position.side_to_move()) >= 1_100
 }
 
 fn piece_count(position: &Position, kind: PieceKind) -> i32 {
@@ -3863,7 +3856,6 @@ mod tests {
                     alpha,
                     beta,
                     3,
-                    None,
                     0,
                     &mut pv,
                     false,
@@ -3917,7 +3909,6 @@ mod tests {
                         -INF,
                         INF,
                         ply,
-                        None,
                         1,
                         &mut pv,
                         false,
@@ -3955,7 +3946,6 @@ mod tests {
                 -INF,
                 INF,
                 MAX_SEARCH_DEPTH,
-                None,
                 1,
                 &mut pv,
                 false,
@@ -3992,10 +3982,20 @@ mod tests {
     fn null_move_is_disabled_in_sparse_endings() {
         let pawn_end = Position::from_fen("4k4/9/9/9/9/9/9/9/4P4/4K4 w - - 0 1").unwrap();
         assert!(!null_move_material_ok(&pawn_end));
-        let rook_end = Position::from_fen("4k4/9/9/9/9/9/9/9/4R4/4K4 w - - 0 1").unwrap();
-        assert!(!null_move_material_ok(&rook_end));
+        let two_pawns = Position::from_fen("4k4/9/4P4/9/4P4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&two_pawns));
+        let defenders_only =
+            Position::from_fen("4k4/9/9/9/4P4/9/4P4/2B1B4/4A4/3AKA3 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&defenders_only));
+        let lone_knight = Position::from_fen("4k4/4a4/9/9/4N4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(!null_move_material_ok(&lone_knight));
         let asymmetric = Position::from_fen("4k4/4p4/4p4/9/9/9/9/9/9/4K4 w - - 0 1").unwrap();
         assert!(!null_move_material_ok(&asymmetric));
+        let rook_knight =
+            Position::from_fen("4k4/3a5/9/9/4p4/9/4P4/4N4/9/3K1R2c w - - 0 1").unwrap();
+        assert!(null_move_material_ok(&rook_knight));
+        let two_knights = Position::from_fen("4k4/9/9/9/3NN4/9/9/9/9/4K4 w - - 0 1").unwrap();
+        assert!(null_move_material_ok(&two_knights));
         let rich = Position::default();
         assert!(null_move_material_ok(&rich));
     }
@@ -4032,17 +4032,7 @@ mod tests {
         assert!(position.generate_legal_quiet_checks_mut().len() > QSEARCH_MAX_QUIET_CHECKS);
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
-        let _ = qsearch(
-            &mut position,
-            &mut context,
-            -INF,
-            INF,
-            8,
-            None,
-            1,
-            &mut pv,
-            false,
-        );
+        let _ = qsearch(&mut position, &mut context, -INF, INF, 8, 1, &mut pv, false);
         assert!(context.quiet_checks_searched <= QSEARCH_MAX_QUIET_CHECKS);
     }
 
@@ -4084,7 +4074,7 @@ mod tests {
         assert!(nonmates >= min_nonmates);
         assert!(!mates.is_empty());
         let mut context = test_search_context(&searcher, None);
-        order_moves(&position, &mut checks, Move::NONE, &context, 8, None);
+        order_moves(&position, &mut checks, Move::NONE, &context, 8);
         assert!(checks[..min_nonmates].iter().all(|mv| !mates.contains(mv)));
         let mut pv = PvLine::new();
         let draw_on_quiet_move = position.halfmove_clock() == 119;
@@ -4094,17 +4084,7 @@ mod tests {
             MATE - 9
         };
         assert_eq!(
-            qsearch(
-                &mut position,
-                &mut context,
-                -INF,
-                INF,
-                8,
-                None,
-                1,
-                &mut pv,
-                false
-            ),
+            qsearch(&mut position, &mut context, -INF, INF, 8, 1, &mut pv, false),
             expected
         );
         if draw_on_quiet_move {
@@ -4213,17 +4193,7 @@ mod tests {
         let stand_pat = searcher.static_eval_pair(&mut position).1;
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
-        let score = qsearch(
-            &mut position,
-            &mut context,
-            -INF,
-            INF,
-            3,
-            None,
-            0,
-            &mut pv,
-            false,
-        );
+        let score = qsearch(&mut position, &mut context, -INF, INF, 3, 0, &mut pv, false);
         assert_eq!(score, stand_pat + piece_value(PieceKind::Pawn));
         assert_eq!(pv.first().map(|mv| mv.uci()).as_deref(), Some("d8c8"));
     }
@@ -4237,33 +4207,13 @@ mod tests {
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
         assert_eq!(
-            qsearch(
-                &mut position,
-                &mut context,
-                -INF,
-                INF,
-                1,
-                None,
-                0,
-                &mut pv,
-                false,
-            ),
+            qsearch(&mut position, &mut context, -INF, INF, 1, 0, &mut pv, false,),
             stand_pat,
         );
 
         let mut context = test_search_context(&searcher, None);
         assert_eq!(
-            qsearch(
-                &mut position,
-                &mut context,
-                -INF,
-                INF,
-                1,
-                None,
-                1,
-                &mut pv,
-                false,
-            ),
+            qsearch(&mut position, &mut context, -INF, INF, 1, 1, &mut pv, false,),
             MATE - 2,
         );
         assert!(matches!(pv[0].uci().as_str(), "d8e8" | "d8d9"));
@@ -4288,17 +4238,7 @@ mod tests {
         let mut context = test_search_context(&searcher, None);
         let mut pv = PvLine::new();
         assert_eq!(
-            qsearch(
-                &mut position,
-                &mut context,
-                -INF,
-                INF,
-                3,
-                None,
-                0,
-                &mut pv,
-                false,
-            ),
+            qsearch(&mut position, &mut context, -INF, INF, 3, 0, &mut pv, false,),
             MATE - 4,
         );
         assert_eq!(pv.first(), Some(&mate));
@@ -4321,7 +4261,6 @@ mod tests {
                 stand_pat - 1,
                 stand_pat + 200,
                 1,
-                None,
                 1,
                 &mut pv,
                 false,
@@ -4377,7 +4316,6 @@ mod tests {
             -INF,
             INF,
             1,
-            None,
             0,
             &mut pv,
             false,

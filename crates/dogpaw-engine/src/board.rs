@@ -985,6 +985,7 @@ impl Position {
         self.see(mv) >= threshold
     }
 
+    #[cfg(test)]
     pub(crate) fn see_sign_legal_capture(&self, mv: Move, threshold: i32) -> bool {
         if let (Some(moved), Some(captured)) = (self.piece_at(mv.from()), self.piece_at(mv.to())) {
             if moved.color != captured.color
