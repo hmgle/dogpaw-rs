@@ -649,13 +649,13 @@ impl MainMovePicker {
         };
 
         if in_check {
-            let moves = position.generate_legal_moves_mut(false);
+            let moves = position.generate_legal_moves_with_check(false, true);
             picker.push_ordered(position, moves, tt_move, context, order_context, false);
             picker.stage = MovePickerStage::Done;
             return picker;
         }
 
-        if !tt_move.is_none() && position.is_legal(tt_move) {
+        if !tt_move.is_none() && position.is_legal_with_check(tt_move, false) {
             picker.tt_move = tt_move;
             picker.push_tt_move(position, tt_move, order_context);
         }
@@ -671,7 +671,7 @@ impl MainMovePicker {
         while self.index >= self.moves.len() {
             match self.stage {
                 MovePickerStage::Captures => {
-                    let mut captures = position.generate_legal_moves_mut(true);
+                    let mut captures = position.generate_legal_moves_with_check(true, false);
                     if !self.tt_move.is_none() {
                         captures.retain(|mv| *mv != self.tt_move);
                     }
@@ -679,7 +679,7 @@ impl MainMovePicker {
                     self.stage = MovePickerStage::Quiets;
                 }
                 MovePickerStage::Quiets => {
-                    let mut quiets = position.generate_legal_quiets_mut();
+                    let mut quiets = position.generate_legal_quiets_with_check(false);
                     if !self.tt_move.is_none() {
                         quiets.retain(|mv| *mv != self.tt_move);
                     }
@@ -2047,7 +2047,8 @@ fn negamax(
 
     // Xiangqi stalemate is a loss, even when static evaluation or a cached
     // bound would otherwise cut off before move generation.
-    if !position.has_legal_moves() {
+    let in_check = position.side_in_check();
+    if !position.has_legal_moves_with_check(in_check) {
         pv.clear();
         return -MATE + i32::from(ply);
     }
@@ -2058,7 +2059,6 @@ fn negamax(
     let side_to_move = position.side_to_move();
     let key = position.key();
     let tt_age = context.searcher.tt_age.load(AtomicOrdering::Relaxed);
-    let in_check = position.is_in_check(side_to_move);
     if ply >= MAX_SEARCH_DEPTH {
         pv.clear();
         return if in_check {
@@ -2242,15 +2242,13 @@ fn negamax(
         });
         let probcut_beta = beta + 110;
         if static_eval >= beta - 60 {
-            let raw_captures = position.generate_legal_moves_mut(true);
+            let raw_captures = position.generate_legal_moves_with_check(true, false);
             let capture_moves = order_captures_with_see(position, raw_captures, tt_move, context);
             for (mv, see_score) in capture_moves {
                 if see_score < 0 {
                     continue;
                 }
-                position
-                    .do_move_with_check_hint(mv, position.gives_check(mv))
-                    .expect("legal capture");
+                position.do_move_unchecked(mv).expect("legal capture");
                 let mut child_pv = PvLine::new();
                 let mut score = -qsearch(
                     position,
@@ -2642,16 +2640,16 @@ fn qsearch(
         if position.is_draw() {
             return 0;
         }
+    }
 
-        if !position.has_legal_moves() {
-            pv.clear();
-            return -MATE + i32::from(ply);
-        }
+    let in_check = position.side_in_check();
+    if !terminal_checked && !position.has_legal_moves_with_check(in_check) {
+        pv.clear();
+        return -MATE + i32::from(ply);
     }
 
     let original_alpha = alpha;
     let key = position.key();
-    let in_check = position.is_in_check(position.side_to_move());
     if ply >= MAX_SEARCH_DEPTH {
         pv.clear();
         return if in_check {
@@ -2684,7 +2682,7 @@ fn qsearch(
     }
 
     if in_check {
-        let mut evasions = position.generate_legal_moves_mut(false);
+        let mut evasions = position.generate_legal_moves_with_check(false, true);
         if evasions.is_empty() {
             pv.clear();
             return -MATE + ply as i32;
@@ -2767,7 +2765,7 @@ fn qsearch(
     }
     alpha = alpha.max(stand_pat);
 
-    let raw_captures = position.generate_legal_moves_mut(true);
+    let raw_captures = position.generate_legal_moves_with_check(true, false);
     // Stalemate was already ruled out at entry, so empty captures here mean
     // only quiet moves remain; they are unsearchable without check budget.
     if raw_captures.is_empty() && checks_left == 0 {
@@ -2823,9 +2821,7 @@ fn qsearch(
         if see_score < 0 {
             continue;
         }
-        position
-            .do_move_with_check_hint(mv, position.gives_check(mv))
-            .expect("legal capture");
+        position.do_move_unchecked(mv).expect("legal capture");
         let mut child_pv = PvLine::new();
         let score = -qsearch(
             position,
@@ -2858,7 +2854,7 @@ fn qsearch(
         return 0;
     }
     if checks_left > 0 && alpha < beta {
-        let mut quiet_checks = position.generate_legal_quiet_checks_mut();
+        let mut quiet_checks = position.generate_legal_quiet_checks_with_check(false);
         order_moves(position, &mut quiet_checks, Move::NONE, context, ply);
         for (index, mv) in quiet_checks.into_iter().enumerate() {
             if context.should_stop() {
@@ -2870,7 +2866,7 @@ fn qsearch(
             // History ordering must not hide an immediate mate beyond the
             // recursive candidate budget. Let qsearch apply repetition and
             // draw rules to terminal children instead of assuming a mate here.
-            if index >= QSEARCH_MAX_QUIET_CHECKS && position.has_legal_moves() {
+            if index >= QSEARCH_MAX_QUIET_CHECKS && position.has_legal_moves_with_check(true) {
                 position.undo_move();
                 continue;
             }

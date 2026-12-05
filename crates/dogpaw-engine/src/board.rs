@@ -608,20 +608,26 @@ impl Position {
     }
 
     pub fn has_legal_moves(&self) -> bool {
+        self.has_legal_moves_with_check(self.side_in_check())
+    }
+
+    pub(crate) fn has_legal_moves_with_check(&self, in_check: bool) -> bool {
         let occupied = self.occupied();
         let occupied_u128 = occupied.as_u128();
         let side = self.side_to_move;
+        let enemy = side.opposite();
         let own_bb = self.occupied_by_color[side.index()];
-        let enemy_bb = self.occupied_by_color[side.opposite().index()];
+        let enemy_bb = self.occupied_by_color[enemy.index()];
         let target_mask = !own_bb;
-        // Check L1-table pieces first (Pawn/Advisor/King) so 99% of nodes avoid
-        // touching the large magic tables when confirming non-stalemate.
+        let (king_danger_from, king_cannon_lines) = self.king_legality_masks(in_check);
+        // Check L1-table non-king pieces first so 99% of nodes confirm
+        // non-stalemate without touching the large rook/cannon magic tables.
         const CHECK_ORDER: [PieceKind; 7] = [
             PieceKind::Pawn,
             PieceKind::Advisor,
-            PieceKind::King,
             PieceKind::Bishop,
             PieceKind::Knight,
+            PieceKind::King,
             PieceKind::Rook,
             PieceKind::Cannon,
         ];
@@ -637,7 +643,7 @@ impl Position {
                     PieceKind::Advisor => attacks::advisor_attacks(from).as_u128() & target_mask,
                     PieceKind::King => {
                         let mut mask = attacks::king_attacks(from).as_u128() & target_mask;
-                        let enemy_king = self.king_sq[side.opposite().index()];
+                        let enemy_king = self.king_sq[enemy.index()];
                         if enemy_king.file() == from.file() && self.clear_line(from, enemy_king) {
                             mask |= square_bb(enemy_king);
                         }
@@ -657,6 +663,13 @@ impl Position {
                             | (attacks::cannon_attacks(from, occupied).as_u128() & enemy_bb)
                     }
                 };
+                if !in_check
+                    && kind != PieceKind::King
+                    && (square_bb(from) & king_danger_from) == 0
+                    && (targets & !king_cannon_lines) != 0
+                {
+                    return true;
+                }
                 while targets != 0 {
                     let to = Square::from_index(targets.trailing_zeros() as u8);
                     targets &= targets - 1;
@@ -839,6 +852,23 @@ impl Position {
 
     pub fn is_in_check(&self, color: Color) -> bool {
         self.is_square_attacked(self.king_sq[color.index()], color.opposite())
+    }
+
+    #[inline(always)]
+    pub(crate) fn side_in_check(&self) -> bool {
+        let in_check = if self.plies_from_null > 0 {
+            if let Some(last) = self.undo_stack.last() {
+                last.gave_check
+            } else {
+                self.is_in_check(self.side_to_move)
+            }
+        } else if !self.null_move_stack.is_empty() {
+            false
+        } else {
+            self.is_in_check(self.side_to_move)
+        };
+        debug_assert_eq!(in_check, self.is_in_check(self.side_to_move));
+        in_check
     }
 
     pub fn is_draw(&self) -> bool {
@@ -1030,8 +1060,47 @@ impl Position {
         let Some(moved) = self.piece_at(mv.from()) else {
             return false;
         };
-        let target = self.king_sq[moved.color.opposite().index()];
-        self.is_square_attacked_after_move_by_bitboards(target, moved.color, mv, moved)
+        let side = moved.color;
+        let enemy = side.opposite();
+        let target = self.king_sq[enemy.index()];
+        if side == self.side_to_move
+            && (self.piece_bitboard(side, PieceKind::Bishop) & HALF_BOARD_MASK[enemy.index()]) == 0
+            && (self.piece_bitboard(side, PieceKind::Advisor) & PALACE_MASK[enemy.index()]) == 0
+        {
+            let from_bit = square_bb(mv.from());
+            let to_bit = square_bb(mv.to());
+            let ek_lines = attacks::rook_pseudo_attacks(target).as_u128();
+            let direct_possible = match moved.kind {
+                PieceKind::Rook | PieceKind::Cannon | PieceKind::King => (to_bit & ek_lines) != 0,
+                PieceKind::Knight => {
+                    (to_bit & attacks::knight_pseudo_attacks(target).as_u128()) != 0
+                }
+                PieceKind::Pawn => (to_bit & attacks::pawn_attacks_to(side, target).as_u128()) != 0,
+                PieceKind::Advisor | PieceKind::Bishop => false,
+            };
+            if !direct_possible {
+                let own_cannons = self.piece_bitboard(side, PieceKind::Cannon);
+                let own_sliders = self.piece_bitboard(side, PieceKind::Rook)
+                    | own_cannons
+                    | square_bb(self.king_sq[side.index()]);
+                let slider_discovered = (from_bit & ek_lines) != 0 && (own_sliders & ek_lines) != 0;
+                let cannon_screen = (to_bit & ek_lines) != 0
+                    && self.board[mv.to().index()].is_none()
+                    && (own_cannons & ek_lines) != 0;
+                let knight_discovered = (from_bit & attacks::knight_to_leg_mask(target).as_u128())
+                    != 0
+                    && (self.piece_bitboard(side, PieceKind::Knight)
+                        & attacks::knight_pseudo_attacks(target).as_u128())
+                        != 0;
+                if !slider_discovered && !cannon_screen && !knight_discovered {
+                    debug_assert!(
+                        !self.is_square_attacked_after_move_by_bitboards(target, side, mv, moved)
+                    );
+                    return false;
+                }
+            }
+        }
+        self.is_square_attacked_after_move_by_bitboards(target, side, mv, moved)
     }
 
     pub(crate) fn least_attacker_value(&self, target: Square, by: Color) -> i32 {
@@ -1481,20 +1550,73 @@ impl Position {
         }
     }
 
+    #[inline(always)]
+    fn king_legality_masks(&self, in_check: bool) -> (PieceBitboard, PieceBitboard) {
+        if in_check {
+            return (!0_u128, !0_u128);
+        }
+        let side = self.side_to_move;
+        let enemy = side.opposite();
+        if (self.piece_bitboard(enemy, PieceKind::Bishop) & HALF_BOARD_MASK[side.index()]) != 0 {
+            return (!0_u128, !0_u128);
+        }
+        let own_king = self.king_sq[side.index()];
+        let king_lines = attacks::rook_pseudo_attacks(own_king).as_u128();
+        let enemy_cannons = self.piece_bitboard(enemy, PieceKind::Cannon);
+        let enemy_sliders = self.piece_bitboard(enemy, PieceKind::Rook)
+            | enemy_cannons
+            | square_bb(self.king_sq[enemy.index()]);
+        let mut danger_from = if (enemy_sliders & king_lines) != 0 {
+            king_lines
+        } else {
+            0
+        };
+        if (self.piece_bitboard(enemy, PieceKind::Knight)
+            & attacks::knight_pseudo_attacks(own_king).as_u128())
+            != 0
+        {
+            danger_from |= attacks::knight_to_leg_mask(own_king).as_u128();
+        }
+        let cannon_lines = if (enemy_cannons & king_lines) != 0 {
+            king_lines
+        } else {
+            0
+        };
+        (danger_from, cannon_lines)
+    }
+
     pub(crate) fn generate_legal_moves_mut(&self, captures_only: bool) -> MoveList {
+        self.generate_legal_moves_with_check(captures_only, self.side_in_check())
+    }
+
+    pub(crate) fn generate_legal_moves_with_check(
+        &self,
+        captures_only: bool,
+        in_check: bool,
+    ) -> MoveList {
         let mut pseudo = MoveList::new();
         self.generate_pseudo_moves(captures_only, &mut pseudo);
+        let (king_danger_from, king_cannon_lines) = self.king_legality_masks(in_check);
         let mut legal = MoveList::new();
         for mv in pseudo {
             let moved = self.board[mv.from().index()].expect("pseudo move piece");
-            if self.is_pseudo_legal_move_legal(mv, moved) {
+            let safe_fast = !in_check
+                && moved.kind != PieceKind::King
+                && (square_bb(mv.from()) & king_danger_from) == 0
+                && (captures_only || (square_bb(mv.to()) & king_cannon_lines) == 0);
+            if safe_fast || self.is_pseudo_legal_move_legal(mv, moved) {
                 legal.push(mv);
             }
         }
         legal
     }
 
+    #[cfg(test)]
     pub(crate) fn generate_legal_quiet_checks_mut(&self) -> MoveList {
+        self.generate_legal_quiet_checks_with_check(self.side_in_check())
+    }
+
+    pub(crate) fn generate_legal_quiet_checks_with_check(&self, in_check: bool) -> MoveList {
         let occupied = self.occupied();
         let empty_mask = !occupied.as_u128();
         let side = self.side_to_move;
@@ -1505,6 +1627,7 @@ impl Position {
         let discovered_from = ek_lines | ek_knight_legs;
         let has_line_cannon = (self.piece_bitboard(side, PieceKind::Cannon) & ek_lines) != 0;
         let direct_pawn_targets = attacks::pawn_attacks_to(side, enemy_king).as_u128();
+        let (king_danger_from, king_cannon_lines) = self.king_legality_masks(in_check);
 
         let mut checks = MoveList::new();
         let mut pieces = self.occupied_by_color[side.index()];
@@ -1556,27 +1679,35 @@ impl Position {
                 PieceKind::King => attacks::king_attacks(from).as_u128() & target_filter,
             };
 
+            let from_safe =
+                !in_check && piece.kind != PieceKind::King && (from_bit & king_danger_from) == 0;
             while targets != 0 {
                 let to = Square::from_index(targets.trailing_zeros() as u8);
                 targets &= targets - 1;
                 let mv = Move::new(from, to);
-                if self.is_square_attacked_after_move_by_bitboards(enemy_king, side, mv, piece)
-                    && self.is_pseudo_legal_move_legal(mv, piece)
-                {
-                    checks.push(mv);
+                if self.is_square_attacked_after_move_by_bitboards(enemy_king, side, mv, piece) {
+                    let safe_fast = from_safe && (square_bb(to) & king_cannon_lines) == 0;
+                    if safe_fast || self.is_pseudo_legal_move_legal(mv, piece) {
+                        checks.push(mv);
+                    }
                 }
             }
         }
         checks
     }
 
-    pub(crate) fn generate_legal_quiets_mut(&self) -> MoveList {
+    pub(crate) fn generate_legal_quiets_with_check(&self, in_check: bool) -> MoveList {
         let mut pseudo = MoveList::new();
         self.generate_pseudo_moves_masked(!self.occupied.as_u128(), &mut pseudo);
+        let (king_danger_from, king_cannon_lines) = self.king_legality_masks(in_check);
         let mut quiets = MoveList::new();
         for mv in pseudo {
             let moved = self.board[mv.from().index()].expect("pseudo quiet piece");
-            if self.is_pseudo_legal_move_legal(mv, moved) {
+            let safe_fast = !in_check
+                && moved.kind != PieceKind::King
+                && (square_bb(mv.from()) & king_danger_from) == 0
+                && (square_bb(mv.to()) & king_cannon_lines) == 0;
+            if safe_fast || self.is_pseudo_legal_move_legal(mv, moved) {
                 quiets.push(mv);
             }
         }
@@ -1599,6 +1730,10 @@ impl Position {
     }
 
     pub(crate) fn is_legal(&self, mv: Move) -> bool {
+        self.is_legal_with_check(mv, self.side_in_check())
+    }
+
+    pub(crate) fn is_legal_with_check(&self, mv: Move, in_check: bool) -> bool {
         if mv.is_none() {
             return false;
         }
@@ -1611,14 +1746,20 @@ impl Position {
         if moved.color != self.side_to_move {
             return false;
         }
-        if self
-            .piece_at(to)
-            .is_some_and(|target| target.color == self.side_to_move)
-        {
+        let target = self.piece_at(to);
+        if target.is_some_and(|piece| piece.color == self.side_to_move) {
             return false;
         }
         if !self.piece_can_move_to_square(moved, from, to) {
             return false;
+        }
+        if !in_check && moved.kind != PieceKind::King {
+            let (king_danger_from, king_cannon_lines) = self.king_legality_masks(false);
+            if (square_bb(from) & king_danger_from) == 0
+                && (target.is_some() || (square_bb(to) & king_cannon_lines) == 0)
+            {
+                return true;
+            }
         }
 
         self.is_pseudo_legal_move_legal(mv, moved)
