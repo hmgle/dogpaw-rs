@@ -610,10 +610,9 @@ struct MoveEntry {
     mv: Move,
     piece: Piece,
     captured_kind: Option<PieceKind>,
-    quiet_score: i32,
-    capture_score: i32,
-    see_score: i32,
     special_quiet: bool,
+    see_score: i16,
+    history_score: i32,
     order_score: i32,
 }
 
@@ -621,12 +620,13 @@ struct MoveEntry {
 enum MovePickerStage {
     Captures,
     Quiets,
+    BadCaptures,
     Done,
 }
 
 struct MainMovePicker {
-    moves: SmallVec<[MoveEntry; 128]>,
-    bad_captures: SmallVec<[MoveEntry; 32]>,
+    moves: SmallVec<[MoveEntry; 96]>,
+    bad_captures: SmallVec<[MoveEntry; 16]>,
     tt_move: Move,
     stage: MovePickerStage,
     index: usize,
@@ -650,7 +650,15 @@ impl MainMovePicker {
 
         if in_check {
             let moves = position.generate_legal_moves_with_check(false, true);
-            picker.push_ordered(position, moves, tt_move, context, order_context, false);
+            picker.push_entries(
+                position,
+                moves,
+                tt_move,
+                context,
+                order_context,
+                false,
+                true,
+            );
             picker.stage = MovePickerStage::Done;
             return picker;
         }
@@ -669,13 +677,23 @@ impl MainMovePicker {
         order_context: &MoveOrderContext,
     ) -> Option<MoveEntry> {
         while self.index >= self.moves.len() {
+            self.moves.clear();
+            self.index = 0;
             match self.stage {
                 MovePickerStage::Captures => {
                     let mut captures = position.generate_legal_moves_with_check(true, false);
                     if !self.tt_move.is_none() {
                         captures.retain(|mv| *mv != self.tt_move);
                     }
-                    self.push_ordered(position, captures, Move::NONE, context, order_context, true);
+                    self.push_entries(
+                        position,
+                        captures,
+                        Move::NONE,
+                        context,
+                        order_context,
+                        true,
+                        false,
+                    );
                     self.stage = MovePickerStage::Quiets;
                 }
                 MovePickerStage::Quiets => {
@@ -683,12 +701,37 @@ impl MainMovePicker {
                     if !self.tt_move.is_none() {
                         quiets.retain(|mv| *mv != self.tt_move);
                     }
-                    self.push_ordered(position, quiets, Move::NONE, context, order_context, false);
+                    self.push_entries(
+                        position,
+                        quiets,
+                        Move::NONE,
+                        context,
+                        order_context,
+                        false,
+                        false,
+                    );
+                    self.stage = MovePickerStage::BadCaptures;
+                }
+                MovePickerStage::BadCaptures => {
                     self.moves.extend(self.bad_captures.drain(..));
                     self.stage = MovePickerStage::Done;
                 }
                 MovePickerStage::Done => return None,
             }
+        }
+        // Lazy stable selection: preserves exact tie ordering of `sort_by_key`
+        // while avoiding O(N log N) sorting on fail-high nodes.
+        let mut best_idx = self.index;
+        let mut best_score = self.moves[best_idx].order_score;
+        for i in (self.index + 1)..self.moves.len() {
+            let score = self.moves[i].order_score;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        if best_idx > self.index {
+            self.moves[self.index..=best_idx].rotate_right(1);
         }
         let entry = self.moves[self.index];
         self.index += 1;
@@ -702,18 +745,18 @@ impl MainMovePicker {
             mv,
             piece,
             captured_kind,
-            quiet_score: 0,
-            capture_score: 0,
-            see_score: 0,
             special_quiet: captured_kind.is_none()
                 && (mv == order_context.killers[0]
                     || mv == order_context.killers[1]
                     || mv == order_context.countermove),
+            see_score: 0,
+            history_score: 0,
             order_score: 100_000,
         });
     }
 
-    fn push_ordered(
+    #[allow(clippy::too_many_arguments)]
+    fn push_entries(
         &mut self,
         position: &Position,
         moves: MoveList,
@@ -721,29 +764,22 @@ impl MainMovePicker {
         context: &SearchContext,
         order_context: &MoveOrderContext,
         defer_bad_captures: bool,
+        in_check: bool,
     ) {
         if moves.is_empty() {
             return;
         }
-
-        let mut cached_from: Option<(Square, i32)> = None;
-        let mut entries = moves
-            .into_iter()
-            .map(|mv| {
-                main_move_entry(
-                    position,
-                    mv,
-                    tt_move,
-                    &context.heuristics,
-                    order_context,
-                    &mut cached_from,
-                )
-            })
-            .collect::<SmallVec<[_; 128]>>();
-        if entries.len() > 1 {
-            entries.sort_by_key(|entry| Reverse(entry.order_score));
-        }
-        for entry in entries {
+        let mut cached_from: Option<(Square, bool)> = None;
+        for mv in moves {
+            let entry = main_move_entry(
+                position,
+                mv,
+                tt_move,
+                &context.heuristics,
+                order_context,
+                in_check,
+                &mut cached_from,
+            );
             if defer_bad_captures && entry.see_score < 0 {
                 self.bad_captures.push(entry);
             } else {
@@ -2338,8 +2374,8 @@ fn negamax(
         let captured_kind = entry.captured_kind;
         let is_quiet = captured_kind.is_none();
         let gives_check = position.gives_check(mv);
-        let quiet_score = entry.quiet_score;
-        let capture_score = entry.capture_score;
+        let quiet_score = entry.history_score;
+        let capture_score = entry.history_score;
         let special_quiet = entry.special_quiet;
         let searched_index = searched_count;
         let quiet_index = quiet_count;
@@ -2996,19 +3032,14 @@ fn order_moves(
             // Pawns (value 80) can never be attacked by a cheaper piece (min SEE attacker is 100).
             let mover_value = piece_value(moved.kind);
             if mover_value > 100 {
-                let from_least = position.least_attacker_value(mv.from(), side.opposite());
-                let to_least = if moved.kind == PieceKind::King {
-                    0
-                } else {
-                    position.least_attacker_value_after_move(mv.to(), side.opposite(), *mv)
-                };
-                if to_least != 0 && to_least < mover_value {
+                let enemy = side.opposite();
+                let from_threatened = position.has_attacker_below(mv.from(), enemy, mover_value);
+                let to_threatened = moved.kind != PieceKind::King
+                    && position.has_attacker_below_after_quiet(mv.to(), enemy, *mv, mover_value);
+                if to_threatened {
                     score -= 96;
                 }
-                if from_least != 0
-                    && from_least < mover_value
-                    && (to_least == 0 || to_least >= mover_value)
-                {
+                if from_threatened && !to_threatened {
                     score += 128;
                 }
             }
@@ -3023,12 +3054,12 @@ fn main_move_entry(
     tt_move: Move,
     heuristics: &SearchHeuristics,
     order_context: &MoveOrderContext,
-    cached_from: &mut Option<(Square, i32)>,
+    in_check: bool,
+    cached_from: &mut Option<(Square, bool)>,
 ) -> MoveEntry {
     let piece = position.piece_at(mv.from()).expect("move piece");
     let captured_kind = position.piece_at(mv.to()).map(|captured| captured.kind);
-    let mut quiet_score = 0;
-    let mut capture_score = 0;
+    let history_score;
     let mut see_score = 0;
     let mut order_score = 0_i32;
 
@@ -3039,10 +3070,11 @@ fn main_move_entry(
     if let Some(captured_kind) = captured_kind {
         let captured_value = piece_value(captured_kind);
         see_score = capture_order_see_score(position, piece, mv, captured_kind);
-        capture_score = captured_value + heuristics.capture_history_score(piece, mv, captured_kind);
+        let cap_hist = heuristics.capture_history_score(piece, mv, captured_kind);
+        history_score = captured_value + cap_hist;
         order_score += 20_000 + captured_value * 16 - piece_value(piece.kind) / 8
             + see_score * 4
-            + heuristics.capture_history_score(piece, mv, captured_kind) * 2;
+            + cap_hist * 2;
         if see_score < 0 {
             order_score += see_score * 8;
         }
@@ -3055,7 +3087,7 @@ fn main_move_entry(
         if mv == order_context.countermove {
             order_score += 7_000;
         }
-        quiet_score = heuristics.history_score(order_context.side_to_move, mv)
+        history_score = heuristics.history_score(order_context.side_to_move, mv)
             + heuristics.continuation_score(
                 order_context.prev_piece,
                 order_context.prev_to,
@@ -3070,33 +3102,28 @@ fn main_move_entry(
             )
             + heuristics.low_ply_score(order_context.ply, mv) * 2
             + heuristics.pawn_history_score(order_context.pawn_key, piece, mv) * 2;
-        order_score += quiet_score;
+        order_score += history_score;
 
         // This is also used by the staged main picker, not only the fallback sorter above.
         // Pawns (value 80) can never be attacked by a cheaper piece (min SEE attacker is 100).
+        // When not in check, our king is not attacked so `from_threatened` is also false.
         let mover_value = piece_value(piece.kind);
-        if mover_value > 100 {
+        if mover_value > 100 && (in_check || piece.kind != PieceKind::King) {
             let enemy = order_context.side_to_move.opposite();
-            let from_least = match *cached_from {
-                Some((sq, val)) if sq == mv.from() => val,
+            let from_threatened = match *cached_from {
+                Some((sq, threatened)) if sq == mv.from() => threatened,
                 _ => {
-                    let val = position.least_attacker_value(mv.from(), enemy);
-                    *cached_from = Some((mv.from(), val));
-                    val
+                    let threatened = position.has_attacker_below(mv.from(), enemy, mover_value);
+                    *cached_from = Some((mv.from(), threatened));
+                    threatened
                 }
             };
-            let to_least = if piece.kind == PieceKind::King {
-                0
-            } else {
-                position.least_attacker_value_after_move(mv.to(), enemy, mv)
-            };
-            if to_least != 0 && to_least < mover_value {
+            let to_threatened = piece.kind != PieceKind::King
+                && position.has_attacker_below_after_quiet(mv.to(), enemy, mv, mover_value);
+            if to_threatened {
                 order_score -= 96;
             }
-            if from_least != 0
-                && from_least < mover_value
-                && (to_least == 0 || to_least >= mover_value)
-            {
+            if from_threatened && !to_threatened {
                 order_score += 128;
             }
         }
@@ -3106,13 +3133,12 @@ fn main_move_entry(
         mv,
         piece,
         captured_kind,
-        quiet_score,
-        capture_score,
-        see_score,
         special_quiet: captured_kind.is_none()
             && (mv == order_context.killers[0]
                 || mv == order_context.killers[1]
                 || mv == order_context.countermove),
+        see_score: see_score as i16,
+        history_score,
         order_score,
     }
 }

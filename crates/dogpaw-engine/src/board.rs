@@ -1103,6 +1103,7 @@ impl Position {
         self.is_square_attacked_after_move_by_bitboards(target, side, mv, moved)
     }
 
+    #[cfg(test)]
     pub(crate) fn least_attacker_value(&self, target: Square, by: Color) -> i32 {
         self.least_attacker_value_from_bitboards(
             target,
@@ -1113,6 +1114,7 @@ impl Position {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn least_attacker_value_after_move(
         &self,
         target: Square,
@@ -1147,6 +1149,98 @@ impl Position {
         )
     }
 
+    /// Returns true iff `by` attacks `target` with a non-king piece whose SEE
+    /// value is strictly less than `max_value` (and `by`'s king does not attack
+    /// `target`, matching `least_attacker_value` semantics where King has SEE 0).
+    pub(crate) fn has_attacker_below(&self, target: Square, by: Color, max_value: i32) -> bool {
+        let target_is_enemy_king =
+            self.piece_at(target) == Some(Piece::new(by.opposite(), PieceKind::King));
+        self.has_attacker_below_occupied(target, by, self.occupied, max_value, target_is_enemy_king)
+    }
+
+    /// Same as `has_attacker_below` after a quiet move `mv` by `by.opposite()`,
+    /// where `by`'s piece bitboards are unchanged and only occupancy updates.
+    pub(crate) fn has_attacker_below_after_quiet(
+        &self,
+        target: Square,
+        by: Color,
+        mv: Move,
+        max_value: i32,
+    ) -> bool {
+        let from_bb = attacks::Bitboard::from_square(mv.from());
+        let to_bb = attacks::Bitboard::from_square(mv.to());
+        let occupied = (self.occupied & !from_bb) | to_bb;
+        self.has_attacker_below_occupied(target, by, occupied, max_value, false)
+    }
+
+    #[inline(always)]
+    fn has_attacker_below_occupied(
+        &self,
+        target: Square,
+        by: Color,
+        occupied: attacks::Bitboard,
+        max_value: i32,
+        target_is_enemy_king: bool,
+    ) -> bool {
+        if max_value <= see_piece_value(PieceKind::Pawn) {
+            return false;
+        }
+        let kings = self.piece_bitboard(by, PieceKind::King);
+        if (attacks::king_attacks(target).as_u128() & kings) != 0 {
+            return false;
+        }
+        let rook_lines = attacks::rook_pseudo_attacks(target).as_u128();
+        if target_is_enemy_king
+            && (rook_lines & kings) != 0
+            && (attacks::rook_attacks(target, occupied).as_u128() & kings) != 0
+        {
+            return false;
+        }
+
+        let pawns = self.piece_bitboard(by, PieceKind::Pawn);
+        if pawns != 0 && (attacks::pawn_attacks_to(by, target).as_u128() & pawns) != 0 {
+            return true;
+        }
+        if max_value <= see_piece_value(PieceKind::Advisor) {
+            return false;
+        }
+        let advisors = self.piece_bitboard(by, PieceKind::Advisor);
+        if advisors != 0 && (attacks::advisor_attacks(target).as_u128() & advisors) != 0 {
+            return true;
+        }
+        let bishops = self.piece_bitboard(by, PieceKind::Bishop);
+        if (bishops & attacks::bishop_pseudo_attacks(target).as_u128()) != 0
+            && (attacks::bishop_attacks(target, occupied).as_u128() & bishops) != 0
+        {
+            return true;
+        }
+        if max_value <= see_piece_value(PieceKind::Knight) {
+            return false;
+        }
+        let knights = self.piece_bitboard(by, PieceKind::Knight);
+        if (knights & attacks::knight_pseudo_attacks(target).as_u128()) != 0
+            && (attacks::knight_to_attacks(target, occupied).as_u128() & knights) != 0
+        {
+            return true;
+        }
+        if max_value <= see_piece_value(PieceKind::Cannon) {
+            return false;
+        }
+        let cannons = self.piece_bitboard(by, PieceKind::Cannon);
+        if (cannons & rook_lines) != 0
+            && (attacks::cannon_attacks(target, occupied).as_u128() & cannons) != 0
+        {
+            return true;
+        }
+        if max_value <= see_piece_value(PieceKind::Rook) {
+            return false;
+        }
+        let rooks = self.piece_bitboard(by, PieceKind::Rook);
+        (rooks & rook_lines) != 0
+            && (attacks::rook_attacks(target, occupied).as_u128() & rooks) != 0
+    }
+
+    #[cfg(test)]
     fn piece_bitboard_after_move(
         &self,
         color: Color,
@@ -1167,6 +1261,7 @@ impl Position {
         bitboard
     }
 
+    #[cfg(test)]
     fn least_attacker_value_from_bitboards<F>(
         &self,
         target: Square,
@@ -2001,60 +2096,109 @@ impl Position {
         let from_bb = attacks::Bitboard::from_square(mv.from());
         let to_bb = attacks::Bitboard::from_square(mv.to());
         let occupied = (self.occupied & !from_bb) | to_bb;
-        let captured = self.piece_at(mv.to());
         let from_piece_bb = square_bb(mv.from());
         let to_piece_bb = square_bb(mv.to());
-        let pieces = |kind| {
-            self.piece_bitboard_after_move(by, kind, moved, captured, from_piece_bb, to_piece_bb)
+        let target_side = by.opposite().index();
+        let rook_lines = attacks::rook_pseudo_attacks(target).as_u128();
+
+        if moved.color != by {
+            // Fast path (`is_pseudo_legal_move_legal`): `moved` is our piece,
+            // so `by`'s bitboards only lose a captured piece at `mv.to()` (if any).
+            let not_to = !to_piece_bb;
+            let pawns = self.piece_bitboard(by, PieceKind::Pawn) & not_to;
+            if pawns != 0 && (attacks::pawn_attacks_to(by, target).as_u128() & pawns) != 0 {
+                return true;
+            }
+            let knights = self.piece_bitboard(by, PieceKind::Knight) & not_to;
+            if (knights & attacks::knight_pseudo_attacks(target).as_u128()) != 0
+                && (attacks::knight_to_attacks(target, occupied).as_u128() & knights) != 0
+            {
+                return true;
+            }
+            let kings = self.piece_bitboard(by, PieceKind::King) & not_to;
+            let rooks_or_flying = (self.piece_bitboard(by, PieceKind::Rook) & not_to) | kings;
+            if (rooks_or_flying & rook_lines) != 0
+                && (attacks::rook_attacks(target, occupied).as_u128() & rooks_or_flying) != 0
+            {
+                return true;
+            }
+            let cannons = self.piece_bitboard(by, PieceKind::Cannon) & not_to;
+            if (cannons & rook_lines) != 0
+                && (attacks::cannon_attacks(target, occupied).as_u128() & cannons) != 0
+            {
+                return true;
+            }
+            if kings != 0 && (attacks::king_attacks(target).as_u128() & kings) != 0 {
+                return true;
+            }
+            let bishops =
+                self.piece_bitboard(by, PieceKind::Bishop) & not_to & HALF_BOARD_MASK[target_side];
+            if bishops != 0
+                && (bishops & attacks::bishop_pseudo_attacks(target).as_u128()) != 0
+                && (attacks::bishop_attacks(target, occupied).as_u128() & bishops) != 0
+            {
+                return true;
+            }
+            let advisors =
+                self.piece_bitboard(by, PieceKind::Advisor) & not_to & PALACE_MASK[target_side];
+            return advisors != 0 && (attacks::advisor_attacks(target).as_u128() & advisors) != 0;
+        }
+
+        // `moved.color == by` (`gives_check` / quiet checks): only `moved.kind` changes.
+        let moved_bb = |kind: PieceKind| -> PieceBitboard {
+            let bb = self.piece_bitboard(by, kind);
+            if moved.kind == kind {
+                (bb & !from_piece_bb) | to_piece_bb
+            } else {
+                bb
+            }
         };
 
-        let pawns = pieces(PieceKind::Pawn);
+        let pawns = moved_bb(PieceKind::Pawn);
         if pawns != 0 && (attacks::pawn_attacks_to(by, target).as_u128() & pawns) != 0 {
             return true;
         }
-        let rook_lines = attacks::rook_pseudo_attacks(target).as_u128();
-        let rooks = pieces(PieceKind::Rook);
-        let kings = pieces(PieceKind::King);
-        let target_is_enemy_king = self.piece_at_after_move(target, mv, moved)
-            == Some(Piece::new(by.opposite(), PieceKind::King));
-        let rook_or_flying = if target_is_enemy_king {
+        let knights = moved_bb(PieceKind::Knight);
+        if (knights & attacks::knight_pseudo_attacks(target).as_u128()) != 0
+            && (attacks::knight_to_attacks(target, occupied).as_u128() & knights) != 0
+        {
+            return true;
+        }
+        let rooks = moved_bb(PieceKind::Rook);
+        let kings = moved_bb(PieceKind::King);
+        let target_is_enemy_king = mv.to() != target && self.king_sq[target_side] == target;
+        let rooks_or_flying = if target_is_enemy_king {
             rooks | kings
         } else {
             rooks
         };
-        if (rook_or_flying & rook_lines) != 0
-            && (attacks::rook_attacks(target, occupied).as_u128() & rook_or_flying) != 0
+        if (rooks_or_flying & rook_lines) != 0
+            && (attacks::rook_attacks(target, occupied).as_u128() & rooks_or_flying) != 0
         {
             return true;
         }
-        let cannons = pieces(PieceKind::Cannon);
+        let cannons = moved_bb(PieceKind::Cannon);
         if (cannons & rook_lines) != 0
             && (attacks::cannon_attacks(target, occupied).as_u128() & cannons) != 0
-        {
-            return true;
-        }
-        let knights = pieces(PieceKind::Knight);
-        if (knights & attacks::knight_pseudo_attacks(target).as_u128()) != 0
-            && (attacks::knight_to_attacks(target, occupied).as_u128() & knights) != 0
         {
             return true;
         }
         if kings != 0 && (attacks::king_attacks(target).as_u128() & kings) != 0 {
             return true;
         }
-        let target_side = by.opposite().index();
-        let bishops = pieces(PieceKind::Bishop)
+        let bishops = moved_bb(PieceKind::Bishop)
             & if target_is_enemy_king {
                 HALF_BOARD_MASK[target_side]
             } else {
                 !0_u128
             };
-        if (bishops & attacks::bishop_pseudo_attacks(target).as_u128()) != 0
+        if bishops != 0
+            && (bishops & attacks::bishop_pseudo_attacks(target).as_u128()) != 0
             && (attacks::bishop_attacks(target, occupied).as_u128() & bishops) != 0
         {
             return true;
         }
-        let advisors = pieces(PieceKind::Advisor)
+        let advisors = moved_bb(PieceKind::Advisor)
             & if target_is_enemy_king {
                 PALACE_MASK[target_side]
             } else {
@@ -2175,6 +2319,7 @@ impl Position {
         }
     }
 
+    #[cfg(test)]
     fn piece_at_after_move(&self, sq: Square, mv: Move, moved: Piece) -> Option<Piece> {
         if sq == mv.from() {
             None
@@ -2728,13 +2873,25 @@ mod tests {
         for index in 0..BOARD_LEN {
             let target = Square::from_index(index as u8);
             for by in Color::ALL {
+                let reference = least_attacker_value_by_scan(position, target, by);
                 assert_eq!(
                     position.least_attacker_value(target, by),
-                    least_attacker_value_by_scan(position, target, by),
+                    reference,
                     "fen={} target={} by={by:?}",
                     position.to_fen(),
                     target.coord(),
                 );
+                if position.piece_at(target) != Some(Piece::new(by, PieceKind::Rook)) {
+                    for threshold in [80, 200, 220, 550, 640, 1200] {
+                        assert_eq!(
+                            position.has_attacker_below(target, by, threshold),
+                            reference != 0 && reference < threshold,
+                            "has_attacker_below fen={} target={} by={by:?} threshold={threshold}",
+                            position.to_fen(),
+                            target.coord(),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2746,6 +2903,7 @@ mod tests {
             let Some(moved) = position.piece_at(mv.from()) else {
                 continue;
             };
+            let is_quiet = position.piece_at(mv.to()).is_none();
             let targets = [
                 mv.from(),
                 mv.to(),
@@ -2754,14 +2912,31 @@ mod tests {
             ];
             for target in targets {
                 for by in Color::ALL {
+                    let reference =
+                        least_attacker_value_after_move_by_scan(position, target, by, mv, moved);
                     assert_eq!(
                         position.least_attacker_value_after_move(target, by, mv),
-                        least_attacker_value_after_move_by_scan(position, target, by, mv, moved),
+                        reference,
                         "fen={} move={} target={} by={by:?}",
                         position.to_fen(),
                         mv.uci(),
                         target.coord(),
                     );
+                    if is_quiet
+                        && target == mv.to()
+                        && moved.kind != PieceKind::King
+                        && by == moved.color.opposite()
+                    {
+                        for threshold in [80, 200, 220, 550, 640, 1200] {
+                            assert_eq!(
+                                position.has_attacker_below_after_quiet(target, by, mv, threshold),
+                                reference != 0 && reference < threshold,
+                                "has_attacker_below_after_quiet fen={} move={} threshold={threshold}",
+                                position.to_fen(),
+                                mv.uci(),
+                            );
+                        }
+                    }
                 }
             }
         }
